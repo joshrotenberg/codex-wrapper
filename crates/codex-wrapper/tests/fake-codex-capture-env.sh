@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
-# Fake codex that records the complete child environment before emitting
+# Fake codex that records the test markers before emitting
 # verified JSONL event shapes. It uses absolute utility paths so a cleared
 # environment does not need PATH in order for the fixture itself to run.
 set -eu
 
 : "${CODEX_WRAPPER_ENV_CAPTURE:?capture path is required}"
-/usr/bin/env > "${CODEX_WRAPPER_ENV_CAPTURE}"
+{
+    # Bash can supply a shell-local PATH even when the child did not inherit it.
+    if compgen -e -X '!PATH' PATH >/dev/null; then
+        echo 'PATH=present'
+    fi
+    if [ -n "${CODEX_WRAPPER_EXPLICIT+x}" ]; then
+        printf 'CODEX_WRAPPER_EXPLICIT=%s\n' "${CODEX_WRAPPER_EXPLICIT}"
+    fi
+    echo 'CODEX_WRAPPER_ENV_CAPTURE=present'
+} > "${CODEX_WRAPPER_ENV_CAPTURE}"
 
 for arg in "$@"; do
     if [ "${arg}" = "-" ]; then

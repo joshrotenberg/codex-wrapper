@@ -47,7 +47,7 @@ pub(crate) struct PidFile {
     path: PathBuf,
 }
 
-/// Complete environment recorded by the fake Codex child, cleaned up on
+/// Environment markers recorded by the fake Codex child, cleaned up on
 /// drop. Each caller supplies a unique label because unit tests share a pid.
 pub(crate) struct EnvCapture {
     path: PathBuf,
@@ -80,8 +80,8 @@ impl Drop for EnvCapture {
     }
 }
 
-/// A [`Codex`] builder backed by a fake binary that records its full
-/// environment and then emits valid JSONL for streaming callers.
+/// A [`Codex`] builder backed by a fake binary that records test-specific
+/// environment markers and then emits valid JSONL for streaming callers.
 pub(crate) fn env_capturing_codex(capture: &EnvCapture) -> CodexBuilder {
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -89,6 +89,7 @@ pub(crate) fn env_capturing_codex(capture: &EnvCapture) -> CodexBuilder {
     Codex::builder()
         .binary("/bin/bash")
         .arg(script.to_str().expect("fixture path is utf-8"))
+        .env_remove("CODEX_WRAPPER_EXPLICIT")
         .env(
             "CODEX_WRAPPER_ENV_CAPTURE",
             capture.path.to_str().expect("capture path is utf-8"),
