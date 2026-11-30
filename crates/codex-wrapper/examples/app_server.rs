@@ -79,5 +79,9 @@ async fn main() -> codex_wrapper::Result<()> {
         }
     }
 
+    // A clean exit returns Ok(()). A forced stop returns an error after
+    // the server has exited and been reaped. Match
+    // Err(codex_wrapper::Error::AppServerForcedShutdown { action, status, .. })
+    // to inspect how it stopped.
     server.shutdown().await
 }

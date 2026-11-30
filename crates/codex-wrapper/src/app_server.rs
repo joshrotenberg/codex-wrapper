@@ -82,7 +82,8 @@
 //! - [`AppServer::shutdown`] closes the server's stdin and waits up to the
 //!   client's termination grace for it to exit. The server stops its running
 //!   commands and exits, in milliseconds when a turn is active. If it does
-//!   not exit in time, this falls back to [`AppServer::terminate`]. Prefer it.
+//!   not exit in time, the wrapper stops it and reports the action used and
+//!   the reaped status through [`Error::AppServerForcedShutdown`].
 //! - [`AppServer::terminate`] has the settled contract of
 //!   [`stream_exec_cancellable`](crate::streaming::stream_exec_cancellable):
 //!   it asks the server's group to stop, waits through the grace period, kills
@@ -263,7 +264,7 @@ use tokio_tungstenite::tungstenite::{Message as WsMessage, protocol::WebSocketCo
 use tracing::{Instrument, debug, warn};
 
 use crate::Codex;
-use crate::error::{Error, OutputStream, Result};
+use crate::error::{Error, OutputStream, Result, ShutdownAction};
 use crate::exec::{GroupKillGuard, SpanOutcome};
 use crate::types::{ApprovalPolicy, SandboxMode};
 
@@ -919,6 +920,9 @@ struct Shared {
     /// this lock, before the client reaps the child, so the reader can never
     /// signal a pid that has been released.
     kill: Mutex<Option<KillTarget>>,
+    /// Preserves a transport-triggered hard stop for a later shutdown.
+    /// Revoking the kill switch synchronizes with writes from the I/O tasks.
+    hard_kill_sent: AtomicBool,
     events: mpsc::UnboundedSender<Event>,
     /// Messages routed to `events` and not yet returned by `next_message`.
     inbound: Budget,
@@ -1004,6 +1008,7 @@ impl Shared {
             stderr_done: AtomicBool::new(false),
             stderr_finished: Notify::new(),
             kill: Mutex::new(kill),
+            hard_kill_sent: AtomicBool::new(false),
             events,
             inbound: Budget::new(
                 limits.queued_messages,
@@ -1055,8 +1060,10 @@ impl Shared {
     fn fire_kill(&self) {
         // Held across the signal, so `revoke_kill` cannot return while one is
         // being sent.
-        if let Some(target) = *locked(&self.kill) {
-            target.signal();
+        if let Some(target) = *locked(&self.kill)
+            && target.signal()
+        {
+            self.hard_kill_sent.store(true, Ordering::Relaxed);
         }
     }
 
@@ -2001,18 +2008,16 @@ impl KillTarget {
     ///
     /// Unix signals the owned group or child. Windows terminates the owned
     /// process using its still-valid native handle.
-    fn signal(self) {
+    fn signal(self) -> bool {
         #[cfg(unix)]
         if let Some(pid) = self.pid {
             if self.group {
-                crate::exec::signal_group(pid, libc::SIGKILL);
+                return crate::exec::signal_group(pid, libc::SIGKILL);
             } else if let Ok(pid) = i32::try_from(pid) {
                 // SAFETY: `kill` on a pid this client spawned. If the child
                 // has already been reaped the call fails, which is the state
                 // we want.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                }
+                return unsafe { libc::kill(pid, libc::SIGKILL) == 0 };
             }
         }
         #[cfg(windows)]
@@ -2020,12 +2025,13 @@ impl KillTarget {
             // SAFETY: this is the owned child's handle, not a reopened PID.
             // The Shared kill lock is held across this call and revoked before
             // reaping or dropping the child can invalidate the handle.
-            unsafe {
-                windows_sys::Win32::System::Threading::TerminateProcess(handle as _, 1);
-            }
+            return unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(handle as _, 1) != 0
+            };
         }
         #[cfg(not(unix))]
         let _ = (self.pid, self.group);
+        false
     }
 }
 
@@ -2403,8 +2409,13 @@ impl AppServer {
                         // Already killed on Unix, where the reader signals
                         // the group as soon as the stream fails. This covers
                         // the platforms that cannot.
-                        if let Some(child) = &mut self.child {
-                            let _ = child.start_kill();
+                        if let Some(child) = &mut self.child
+                            && child.start_kill().is_ok()
+                        {
+                            self.handle
+                                .shared
+                                .hard_kill_sent
+                                .store(true, Ordering::Relaxed);
                         }
                         Err(self.handle.shared.error_for(&reason, None))
                     }
@@ -2419,17 +2430,26 @@ impl AppServer {
 
     /// End the session and wait for the server to exit.
     ///
-    /// Closes the server's stdin and waits up to the client's termination
-    /// grace for it to exit on its own. If it does not, this falls back to
-    /// [`terminate`](Self::terminate) and returns `Ok`, since the caller asked
-    /// for the end. An attached connection closes its local socket immediately;
-    /// the shared server keeps running. Pending requests fail on both paths.
+    /// Closes the owned server's stdin and waits up to the client's
+    /// [termination grace](crate::CodexBuilder::termination_grace). A clean
+    /// exit without a stop action returns `Ok(())`. If the wait expires,
+    /// the wrapper uses the same stop policy as [`terminate`](Self::terminate).
+    /// If the leader has already exited cleanly at the first check after the
+    /// timeout, shutdown can return `Ok(())` even if it signals the rest of
+    /// the group.
+    /// An attached connection closes its own socket and returns `Ok(())`.
+    /// Pending requests fail when either kind of connection closes.
     ///
     /// # Errors
     ///
-    /// If the server exits with a non-zero status by itself, the failure is
-    /// classified from its stderr like any failed command
-    /// ([`Error::CommandFailed`] and its refinements).
+    /// - A nonzero exit without a stop action is classified from stderr
+    ///   as [`Error::CommandFailed`] or one of its refinements.
+    /// - [`Error::AppServerSignaled`] carries the native status if the server
+    ///   died from a signal without wrapper intervention.
+    /// - [`Error::AppServerForcedShutdown`] carries the stop action and
+    ///   native status when the wrapper intervened on the server itself,
+    ///   even if the status is successful. The server has been reaped.
+    /// - [`Error::Io`] reports a failure to stop or reap the server.
     pub async fn shutdown(mut self) -> Result<()> {
         // The child is about to be reaped, after which its pid is not ours to
         // signal.
@@ -2444,32 +2464,68 @@ impl AppServer {
             return Ok(());
         };
         let _ = self.handle.writer.send(Outgoing::Close);
-        match tokio::time::timeout(self.termination_grace, child.wait()).await {
-            Ok(Ok(status)) => {
-                self.group.disarm();
-                self.handle.shared.stderr_settled().await;
-                self.handle.shared.fail(Closed::Terminated);
-                let code = status.code().unwrap_or(-1);
-                if status.success() {
-                    self.outcome.settle("ok", Some(code));
-                    return Ok(());
+        let (status, action) =
+            match tokio::time::timeout(self.termination_grace, child.wait()).await {
+                Ok(Ok(status)) => {
+                    self.group.disarm();
+                    (status, None)
                 }
-                self.outcome.settle("failed", Some(code));
-                Err(Error::from_command_failure(
-                    self.command.clone(),
-                    code,
-                    String::new(),
-                    self.handle.shared.stderr_summary(),
-                    self.working_dir.clone(),
-                ))
-            }
-            Ok(Err(error)) => Err(Error::Io {
-                message: format!("failed to wait on codex app-server: {error}"),
-                source: error,
-                working_dir: self.working_dir.clone(),
-            }),
-            Err(_) => self.terminate().await,
+                Ok(Err(error)) => {
+                    #[cfg(unix)]
+                    if error.raw_os_error() == Some(libc::ECHILD) {
+                        self.group.disarm();
+                    }
+                    self.outcome.settle("error", None);
+                    return Err(self.wait_error(error));
+                }
+                Err(_) => {
+                    self.handle.shared.fail(Closed::Terminated);
+                    crate::exec::terminate_and_reap(child, &mut self.group, self.termination_grace)
+                        .await
+                        .map_err(|error| {
+                            self.outcome.settle("cleanup_failed", None);
+                            self.wait_error(error)
+                        })?
+                }
+            };
+        let action = if self.handle.shared.hard_kill_sent.load(Ordering::Relaxed)
+            && crate::exec::hard_kill_matches(status)
+        {
+            Some(ShutdownAction::Kill)
+        } else {
+            action
+        };
+        self.handle.shared.stderr_settled().await;
+        self.handle.shared.fail(Closed::Terminated);
+        let code = status.code();
+        if action.is_none() && status.success() {
+            self.outcome.settle("ok", code);
+            return Ok(());
         }
+        self.outcome.settle(
+            if action.is_some() {
+                "forced_shutdown"
+            } else {
+                "failed"
+            },
+            code,
+        );
+        let stderr = self.handle.shared.stderr_summary();
+        Err(match (action, code) {
+            (Some(action), _) => Error::AppServerForcedShutdown {
+                action,
+                status,
+                stderr,
+            },
+            (None, None) => Error::AppServerSignaled { status, stderr },
+            (None, Some(code)) => Error::from_command_failure(
+                self.command.clone(),
+                code,
+                String::new(),
+                stderr,
+                self.working_dir.clone(),
+            ),
+        })
     }
 
     /// Stop the server and its process group, and wait until it is gone.
@@ -2493,15 +2549,25 @@ impl AppServer {
             self.outcome.settle("cancelled", None);
             return Ok(());
         };
-        let result = crate::exec::terminate_and_reap(
-            child,
-            &mut self.group,
-            self.termination_grace,
-            self.working_dir.as_deref(),
-        )
-        .await;
-        self.outcome.settle("cancelled", None);
-        result
+        match crate::exec::terminate_and_reap(child, &mut self.group, self.termination_grace).await
+        {
+            Ok(_) => {
+                self.outcome.settle("cancelled", None);
+                Ok(())
+            }
+            Err(error) => {
+                self.outcome.settle("cleanup_failed", None);
+                Err(self.wait_error(error))
+            }
+        }
+    }
+
+    fn wait_error(&self, source: std::io::Error) -> Error {
+        Error::Io {
+            message: format!("failed to wait on codex app-server: {source}"),
+            source,
+            working_dir: self.working_dir.clone(),
+        }
     }
 
     /// Clean up after a failed handshake and choose the error to report.
@@ -2555,13 +2621,8 @@ impl AppServer {
         }
 
         self.handle.shared.fail(Closed::Terminated);
-        let _ = crate::exec::terminate_and_reap(
-            child,
-            &mut self.group,
-            self.termination_grace,
-            self.working_dir.as_deref(),
-        )
-        .await;
+        let _ =
+            crate::exec::terminate_and_reap(child, &mut self.group, self.termination_grace).await;
         self.outcome.settle(outcome, None);
         error
     }
@@ -2590,8 +2651,15 @@ mod tests {
     use super::*;
     use crate::CodexBuilder;
     use crate::test_support::{PidFile, is_running_for_test, wait_until_gone};
+    use std::os::unix::process::ExitStatusExt;
+
+    const FORCED_STOP_GRACE: Duration = Duration::from_millis(500);
 
     fn fake(mode: &str) -> CodexBuilder {
+        fake_with_grace(mode, Duration::from_secs(10))
+    }
+
+    fn fake_with_grace(mode: &str, grace: Duration) -> CodexBuilder {
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
             .join("fake-app-server.sh");
@@ -2599,8 +2667,7 @@ mod tests {
             .binary("/bin/bash")
             .arg(script.to_str().expect("fixture path is utf-8"))
             .env("FAKE_APP_SERVER_MODE", mode)
-            // Terminating always waits out the grace, so keep it short.
-            .termination_grace(Duration::from_millis(100))
+            .termination_grace(grace)
             // A lost answer should fail a test after this, not hang it.
             .timeout(Duration::from_secs(20))
     }
@@ -3073,10 +3140,7 @@ mod tests {
     /// failure this guards.
     #[tokio::test]
     async fn a_server_that_exits_cleanly_before_answering_fails_the_start_without_waiting() {
-        let codex = fake("exit-clean")
-            .termination_grace(Duration::from_secs(4))
-            .build()
-            .unwrap();
+        let codex = fake("exit-clean").build().unwrap();
         let started_at = std::time::Instant::now();
         let error = AppServer::builder(&codex).start().await.unwrap_err();
         assert!(
@@ -3094,7 +3158,9 @@ mod tests {
     /// replaced by an exit status.
     #[tokio::test]
     async fn invalid_json_during_the_handshake_is_reported_as_invalid_json() {
-        let codex = fake("bad-init").build().unwrap();
+        let codex = fake_with_grace("bad-init", FORCED_STOP_GRACE)
+            .build()
+            .unwrap();
         let error = AppServer::builder(&codex).start().await.unwrap_err();
         assert!(
             matches!(&error, Error::AppServerProtocol { message } if message.contains("invalid JSON")),
@@ -3184,7 +3250,8 @@ mod tests {
         server.shutdown().await.unwrap();
         assert!(!armed(&shared), "shutdown left the switch armed");
 
-        let server = started("turn").await;
+        let codex = fake_with_grace("turn", FORCED_STOP_GRACE).build().unwrap();
+        let server = AppServer::builder(&codex).start().await.unwrap();
         let shared = Arc::clone(&server.handle.shared);
         server.terminate().await.unwrap();
         assert!(!armed(&shared), "terminate left the switch armed");
@@ -3496,6 +3563,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_reports_a_nonzero_exit_on_eof() {
+        let error = started("exit-on-eof").await.shutdown().await.unwrap_err();
+        assert!(matches!(error, Error::CommandFailed { exit_code: 17, .. }));
+    }
+
+    #[tokio::test]
+    async fn shutdown_allows_a_clean_exit_without_a_process_group() {
+        let codex = fake("turn").process_group(false).build().unwrap();
+        let server = AppServer::builder(&codex).start().await.unwrap();
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_a_nonzero_exit_without_a_process_group() {
+        let codex = fake("exit-on-eof").process_group(false).build().unwrap();
+        let server = AppServer::builder(&codex).start().await.unwrap();
+        let error = server.shutdown().await.unwrap_err();
+        assert!(matches!(error, Error::CommandFailed { exit_code: 17, .. }));
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_a_signal_the_wrapper_did_not_send() {
+        let error = started("signal-on-eof").await.shutdown().await.unwrap_err();
+        assert!(
+            matches!(error, Error::AppServerSignaled { status, .. } if status.signal() == Some(libc::SIGUSR1)),
+            "{error:?}"
+        );
+        assert_eq!(error.exit_code(), None);
+    }
+
+    #[tokio::test]
     async fn shutdown_falls_back_to_termination_when_the_server_ignores_eof() {
         let pid_file = PidFile::new("app-server-ignores-eof");
         let codex = fake("ignores-eof")
@@ -3511,7 +3609,15 @@ mod tests {
         let server = AppServer::builder(&codex).start().await.unwrap();
         let (parent, child) = read_pids(&pid_file).await;
 
-        server.shutdown().await.unwrap();
+        let error = server.shutdown().await.unwrap_err();
+        assert!(
+            matches!(error, Error::AppServerForcedShutdown {
+                action: ShutdownAction::Signal(crate::TerminationSignal::Terminate),
+                status,
+                ..
+            } if status.success()),
+            "{error:?}"
+        );
 
         // Asked to stop before it was killed, not just killed.
         let marker = term_marker(&pid_file);
@@ -3528,6 +3634,102 @@ mod tests {
         assert!(
             wait_until_gone(child).await,
             "the server's subprocess ({child}) survived shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_sigterm_and_the_exit_code_from_the_handler() {
+        for code in [0, 17] {
+            let codex = fake_with_grace("exit-on-term", FORCED_STOP_GRACE)
+                .env("FAKE_APP_SERVER_TERM_EXIT_CODE", code.to_string())
+                .build()
+                .unwrap();
+            let server = AppServer::builder(&codex).start().await.unwrap();
+            let error = server.shutdown().await.unwrap_err();
+            assert!(
+                matches!(error, Error::AppServerForcedShutdown {
+                    action: ShutdownAction::Signal(crate::TerminationSignal::Terminate),
+                    status,
+                    ..
+                } if status.code() == Some(code)),
+                "{error:?}"
+            );
+            assert_eq!(error.exit_code(), Some(code));
+            assert!(error.to_string().contains("SIGTERM"));
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_sigkill_with_or_without_a_process_group() {
+        for process_group in [true, false] {
+            let codex = fake_with_grace("ignores-term", FORCED_STOP_GRACE)
+                .process_group(process_group)
+                .build()
+                .unwrap();
+            let server = AppServer::builder(&codex).start().await.unwrap();
+            let error = server.shutdown().await.unwrap_err();
+            assert!(
+                matches!(error, Error::AppServerForcedShutdown {
+                    action: ShutdownAction::Kill,
+                    status,
+                    ..
+                } if status.signal() == Some(libc::SIGKILL)),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("SIGKILL"));
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_a_hard_stop_already_sent_on_a_transport_failure() {
+        let mut server = started("bad-json").await;
+        loop {
+            match server.next_message().await {
+                Ok(Some(_)) => {}
+                Err(Error::AppServerProtocol { .. }) => break,
+                result => panic!("expected a protocol error, got {result:?}"),
+            }
+        }
+        let error = server.shutdown().await.unwrap_err();
+        assert!(
+            matches!(error, Error::AppServerForcedShutdown {
+                action: ShutdownAction::Kill,
+                status,
+                ..
+            } if status.signal() == Some(libc::SIGKILL)),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_preserves_an_independent_exit_during_the_second_grace() {
+        let term = PidFile::new("app-server-late-exit-term");
+        let gate = PidFile::new("app-server-late-exit-gate");
+        let codex = fake_with_grace("late-exit", Duration::from_secs(2))
+            .env("FAKE_APP_SERVER_TERM_MARKER", term.path().to_str().unwrap())
+            .env("FAKE_APP_SERVER_EXIT_GATE", gate.path().to_str().unwrap())
+            .build()
+            .unwrap();
+        let server = AppServer::builder(&codex).start().await.unwrap();
+        let release = async {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while !term.path().exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the server did not observe SIGTERM");
+            std::fs::write(gate.path(), "").unwrap();
+        };
+        let (result, ()) = tokio::join!(server.shutdown(), release);
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, Error::AppServerForcedShutdown {
+                action: ShutdownAction::Signal(crate::TerminationSignal::Terminate),
+                status,
+                ..
+            } if status.code() == Some(17)),
+            "{error:?}"
         );
     }
 
@@ -3587,7 +3789,7 @@ mod tests {
         );
         // A timeout is a verdict on one request, not on the session.
         assert!(handle.notify("initialized", Value::Null).is_ok());
-        server.terminate().await.unwrap();
+        server.shutdown().await.unwrap();
     }
 
     /// A request future that is dropped after it has queued its line must not
@@ -4199,7 +4401,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_queue_overflow_fails_the_request_waiting_behind_it() {
-        let codex = fake("burst")
+        let codex = fake_with_grace("burst", FORCED_STOP_GRACE)
             .env("FAKE_APP_SERVER_BURST", "30")
             .build()
             .unwrap();
@@ -4238,7 +4440,7 @@ mod tests {
             ("approval", 5, "item/started"),
             ("turn", 9, "thread/status/changed"),
         ] {
-            let codex = fake(mode).build().unwrap();
+            let codex = fake_with_grace(mode, FORCED_STOP_GRACE).build().unwrap();
             let mut server = AppServer::builder(&codex)
                 .max_queued_messages(max)
                 .start()
