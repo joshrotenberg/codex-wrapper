@@ -288,6 +288,40 @@ The CLI reports **token counts, not money**. There is no cost field to read.
 Converting tokens to dollars needs a per-model price table the CLI does not
 provide, so this crate does not guess at one.
 
+## Structured Output
+
+`structured::OutputSchema` writes a `serde_json::Value` schema to a private
+temporary file for `--output-schema` and removes it on drop. Keep it in scope
+until the run that uses it has finished. `QueryResult::decode_structured`
+decodes the final agent message into your own type without running the CLI
+again:
+
+```rust
+use codex_wrapper::structured::OutputSchema;
+use codex_wrapper::ExecCommand;
+
+#[derive(serde::Deserialize)]
+struct Person { name: String }
+
+let schema = OutputSchema::new(&serde_json::json!({
+    "type": "object",
+    "properties": {"name": {"type": "string"}},
+    "required": ["name"],
+    "additionalProperties": false
+}))?;
+let result = ExecCommand::new("Extract the name from: Hi, I'm Ada Lovelace.")
+    .output_schema(schema.path().to_string_lossy())
+    .execute_json(&codex)
+    .await?;
+let person: Person = result.decode_structured()?;
+```
+
+Codex enforces the schema; the crate does not re-validate the value. A
+`turn.failed` turn, a missing `turn.completed`, a missing or `null` message,
+invalid JSON, a non-object value and a type mismatch are separate
+`StructuredOutputError` variants. A non-zero exit is still `Error::CommandFailed`
+from the execution call.
+
 ## JSONL Output Parsing
 
 Use `execute_json_lines()` to parse the raw structured events from `--json`
@@ -988,6 +1022,19 @@ option under the same name.
 Process groups are Unix-only. Elsewhere explicit cancellation kills and awaits the direct child,
 and `termination_signal` has no effect. Reaping also needs the Tokio
 runtime to remain alive; the abrupt dropped-future fallback cannot settle during runtime teardown.
+
+## Inherited File Descriptors
+
+On macOS and iOS, the wrapper uses fork and exec to mark inherited file descriptors above 2
+close-on-exec in the child before exec. Rust creates pipes and sets their close-on-exec flags in
+separate calls on these targets. The hook keeps a wrapper child from holding a sibling's pipe past
+exec and delaying EOF. A descriptor that the embedding program deliberately makes inheritable is
+also excluded if it falls within the scan. There is no opt-out.
+
+The walk ends at the soft open-file limit or descriptor 65,536, whichever is lower. Descriptors at
+or above that bound can still be inherited. Children started directly by the embedding program can
+still inherit the wrapper's pipes during the same window. Other Unix targets retain their existing
+spawn behavior.
 
 ## Steering a Running Turn
 

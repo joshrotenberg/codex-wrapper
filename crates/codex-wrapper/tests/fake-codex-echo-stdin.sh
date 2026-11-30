@@ -8,6 +8,13 @@
 # Emits the real event vocabulary so the JSONL paths can consume it, with the
 # stdin content as the agent message.
 prompt=$(cat)
+if [ -n "${CODEX_WRAPPER_TEST_FD:-}" ]; then
+  if ( : >&"$CODEX_WRAPPER_TEST_FD" ) 2>/dev/null; then
+    prompt=fd-open
+  else
+    prompt=fd-closed
+  fi
+fi
 escaped=${prompt//\\/\\\\}
 escaped=${escaped//\"/\\\"}
 escaped=${escaped//$'\n'/\\n}

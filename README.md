@@ -1023,6 +1023,19 @@ Process groups are Unix-only. Elsewhere explicit cancellation kills and awaits t
 and `termination_signal` has no effect. Reaping also needs the Tokio
 runtime to remain alive; the abrupt dropped-future fallback cannot settle during runtime teardown.
 
+## Inherited File Descriptors
+
+On macOS and iOS, the wrapper uses fork and exec to mark inherited file descriptors above 2
+close-on-exec in the child before exec. Rust creates pipes and sets their close-on-exec flags in
+separate calls on these targets. The hook keeps a wrapper child from holding a sibling's pipe past
+exec and delaying EOF. A descriptor that the embedding program deliberately makes inheritable is
+also excluded if it falls within the scan. There is no opt-out.
+
+The walk ends at the soft open-file limit or descriptor 65,536, whichever is lower. Descriptors at
+or above that bound can still be inherited. Children started directly by the embedding program can
+still inherit the wrapper's pipes during the same window. Other Unix targets retain their existing
+spawn behavior.
+
 ## Steering a Running Turn
 
 `codex exec` takes one prompt per process and cannot change a turn once it is running. The

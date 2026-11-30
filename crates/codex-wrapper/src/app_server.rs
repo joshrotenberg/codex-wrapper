@@ -257,7 +257,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdout};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 #[cfg(unix)]
 use tokio_tungstenite::tungstenite::{Message as WsMessage, protocol::WebSocketConfig};
@@ -1700,16 +1700,12 @@ impl<'a> AppServerBuilder<'a> {
         );
 
         let mut outcome = SpanOutcome::start(span.clone());
-        let mut command = Command::new(&codex.binary);
+        let mut command =
+            crate::exec::child_command(&codex.binary, codex.process_group, codex.die_with_parent);
         command.args(&args);
         command.stdin(std::process::Stdio::piped());
         command.stdout(std::process::Stdio::piped());
         command.stderr(std::process::Stdio::piped());
-        // As for streaming: dropping the client must not leave the server
-        // running with no handle left to stop it.
-        command.kill_on_drop(true);
-        crate::exec::own_process_group(&mut command, codex.process_group);
-        crate::exec::apply_die_with_parent(&mut command, codex.die_with_parent);
         if let Some(dir) = &codex.working_dir {
             command.current_dir(dir);
         }
@@ -2707,6 +2703,22 @@ mod tests {
                 ServerMessage::Request(r) => r.method.as_str(),
             })
             .collect()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[tokio::test]
+    async fn owned_app_server_marks_inherited_descriptors_close_on_exec() {
+        use crate::test_support::inheritable_pipe_writer;
+        use std::os::fd::AsRawFd;
+
+        let writer = inheritable_pipe_writer();
+        let codex = fake("turn")
+            .env("CODEX_WRAPPER_TEST_FD", writer.as_raw_fd().to_string())
+            .build()
+            .unwrap();
+        let server = AppServer::builder(&codex).start().await.unwrap();
+        assert_eq!(server.server_info().user_agent, "fd-closed");
+        server.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -5064,6 +5076,8 @@ mod tests {
 #[cfg(all(test, windows))]
 #[tokio::test]
 async fn a_fatal_limit_terminates_the_windows_child_without_an_event_consumer() {
+    use tokio::process::Command;
+
     let mut child = Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"])
         .kill_on_drop(true)
