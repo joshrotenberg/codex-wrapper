@@ -2,6 +2,7 @@
 //! binary, including timeout and retry support.
 
 use std::fmt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use tokio::process::Command;
@@ -125,14 +126,14 @@ impl Drop for SpanOutcome {
 /// that stay in that group. Tools that detach require cooperative CLI cleanup;
 /// `kill_on_drop` alone only reaches the direct child.
 #[cfg(unix)]
-pub(crate) fn own_process_group(cmd: &mut Command, enabled: bool) {
+fn own_process_group(cmd: &mut Command, enabled: bool) {
     if enabled {
         cmd.process_group(0);
     }
 }
 
 #[cfg(not(unix))]
-pub(crate) fn own_process_group(_cmd: &mut Command, _enabled: bool) {}
+fn own_process_group(_cmd: &mut Command, _enabled: bool) {}
 
 /// Whether [`CodexBuilder::die_with_parent`](crate::CodexBuilder::die_with_parent)
 /// has a kernel-level effect on this platform.
@@ -177,7 +178,7 @@ fn pdeathsig_hook() -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'stat
 }
 
 /// Apply the parent-death policy to a spawn command.
-pub(crate) fn apply_die_with_parent(cmd: &mut Command, enabled: bool) {
+fn apply_die_with_parent(cmd: &mut Command, enabled: bool) {
     #[cfg(unix)]
     if enabled {
         // SAFETY: `pdeathsig_hook` uses only async-signal-safe operations.
@@ -188,6 +189,51 @@ pub(crate) fn apply_die_with_parent(cmd: &mut Command, enabled: bool) {
     #[cfg(not(unix))]
     {
         let _ = (cmd, enabled);
+    }
+}
+
+/// Construct a CLI command with the process policies shared by every spawn path.
+pub(crate) fn child_command(binary: &Path, process_group: bool, die_with_parent: bool) -> Command {
+    let mut cmd = Command::new(binary);
+    // Dropping a future must stop a child even when it shares the parent's group.
+    cmd.kill_on_drop(true);
+    own_process_group(&mut cmd, process_group);
+    apply_die_with_parent(&mut cmd, die_with_parent);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    mark_inherited_fds_close_on_exec(&mut cmd);
+    cmd
+}
+
+/// On macOS and iOS, Rust creates pipes before setting CLOEXEC. A concurrent
+/// fork can inherit the pipes in that window and delay EOF for a sibling.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn mark_inherited_fds_close_on_exec(cmd: &mut Command) {
+    // Bound the number of fcntl calls even if the soft limit is huge or
+    // unlimited. Query the limit in the parent so the hook needs no getrlimit.
+    const FD_SCAN_LIMIT: libc::c_int = 65_536;
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: getrlimit initializes the struct on success.
+    let end = unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) == 0 {
+            limit
+                .assume_init()
+                .rlim_cur
+                .min(FD_SCAN_LIMIT as libc::rlim_t) as libc::c_int
+        } else {
+            FD_SCAN_LIMIT
+        }
+    };
+
+    // SAFETY: fcntl is async-signal-safe. Setting CLOEXEC leaves Rust's
+    // exec-status descriptor open so it can report a failed exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            for fd in 3..end {
+                // Empty slots (EBADF) and other failures are best effort.
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
     }
 }
 
@@ -844,7 +890,7 @@ async fn run_internal_inner(
         die_with_parent,
         on_spawn,
     } = spec;
-    let mut cmd = Command::new(binary);
+    let mut cmd = child_command(binary, process_group, die_with_parent);
     cmd.args(args);
 
     // Pipe stdin only when there is a prompt to write. Otherwise close it, so
@@ -854,13 +900,6 @@ async fn run_internal_inner(
     } else {
         cmd.stdin(std::process::Stdio::null());
     }
-
-    // Kill the child if this future is dropped: on timeout, on caller
-    // cancellation, or on task abort. Without this, tokio detaches the child
-    // and codex keeps running with no handle left to stop it.
-    cmd.kill_on_drop(true);
-    own_process_group(&mut cmd, process_group);
-    apply_die_with_parent(&mut cmd, die_with_parent);
 
     if let Some(dir) = working_dir {
         cmd.current_dir(dir);
@@ -1143,6 +1182,126 @@ pub(crate) fn apply_child_environment(
 mod tests {
     use super::*;
     use crate::CodexCommand;
+
+    #[test]
+    fn production_commands_use_child_command() {
+        fn check_directory(dir: &Path) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    check_directory(&path);
+                    continue;
+                }
+                if path.extension().and_then(|ext| ext.to_str()) != Some("rs")
+                    || entry.file_name() == "test_support.rs"
+                {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                let mut test_item = false;
+                let mut skip_body = false;
+                for (index, line) in source.lines().enumerate() {
+                    if skip_body {
+                        // Rustfmt puts a top-level item's closing brace at column zero.
+                        skip_body = line != "}";
+                        continue;
+                    }
+                    test_item |= line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,");
+                    if line.is_empty()
+                        || line.starts_with("#[")
+                        || line.trim_start().starts_with("//")
+                    {
+                        continue;
+                    }
+                    let shared_constructor = entry.file_name() == "exec.rs"
+                        && line.starts_with("pub(crate) fn child_command(");
+                    skip_body = (std::mem::take(&mut test_item) || shared_constructor)
+                        && line.ends_with('{');
+                    if skip_body {
+                        continue;
+                    }
+                    // If this fails, use child_command for the new launch so
+                    // it gets the same process policies as the existing paths.
+                    assert!(
+                        line.match_indices("Command::new(").all(|(offset, _)| {
+                            line[..offset].ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+                        }),
+                        "{}:{}: use crate::exec::child_command for production spawns",
+                        path.display(),
+                        index + 1
+                    );
+                }
+            }
+        }
+
+        check_directory(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    }
+
+    #[cfg(all(unix, not(target_os = "fuchsia")))]
+    async fn buffered_descriptor_probe(expected: &str) {
+        use crate::test_support::{inheritable_pipe_writer, stdin_echo_codex};
+        use std::os::fd::AsRawFd;
+
+        let writer = inheritable_pipe_writer();
+        let codex = stdin_echo_codex()
+            .env("CODEX_WRAPPER_TEST_FD", writer.as_raw_fd().to_string())
+            .build()
+            .unwrap();
+        let output = crate::ExecCommand::new("probe")
+            .execute(&codex)
+            .await
+            .unwrap();
+        assert!(
+            output.stdout.contains(&format!(r#""text":"{expected}""#)),
+            "{output:?}"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[tokio::test]
+    async fn buffered_exec_marks_inherited_descriptors_close_on_exec() {
+        buffered_descriptor_probe("fd-closed").await;
+    }
+
+    // Fuchsia's native launcher only transfers the configured stdio.
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "fuchsia"))
+    ))]
+    #[tokio::test]
+    async fn buffered_exec_preserves_inheritable_descriptors() {
+        buffered_descriptor_probe("fd-open").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_reports_missing_and_non_executable_binaries() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let binary = crate::test_support::PidFile::new("unlaunchable-binary");
+        let codex = Codex::builder().binary(binary.path()).build().unwrap();
+        for errno in [libc::ENOENT, libc::EACCES] {
+            if errno == libc::EACCES {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(binary.path())
+                    .unwrap();
+            }
+            let error = crate::VersionCommand::new()
+                .execute(&codex)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, Error::Io { message, source, working_dir: None }
+                    if message == &format!("failed to spawn codex: {source}")
+                    && source.raw_os_error() == Some(errno)),
+                "expected spawn errno {errno}, got {error:?}"
+            );
+        }
+    }
 
     #[test]
     fn typed_rollout_budget_suppresses_conflicting_client_global_toggles() {
@@ -1698,12 +1857,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn output_within_the_ceiling_is_returned_whole() {
-        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fake-codex-echo-stdin.sh");
-        let codex = Codex::builder()
-            .binary("/bin/bash")
-            .arg(script.to_str().unwrap())
+        let codex = crate::test_support::stdin_echo_codex()
             .output_limit(64 * 1024)
             .build()
             .expect("bash must exist");

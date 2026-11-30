@@ -197,7 +197,15 @@ while IFS= read -r line; do
         printf '\033[2m2026-09-24T04:17:33.188167Z\033[0m \033[31mERROR\033[0m \033[2mrmcp::transport::worker\033[0m\033[2m:\033[0m worker quit with fatal: Transport channel closed, when Client(HttpRequest(HttpRequest("http/request failed: error sending request for url (http://127.0.0.1:3001/)")))\n' >&2
       done
     fi
-    result "$id" '{"userAgent":"codex-wrapper-test/0.149.0 (Mac OS 27.0.0; arm64) test (codex-wrapper-test; 0)","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"macos"}'
+    user_agent='codex-wrapper-test/0.149.0 (Mac OS 27.0.0; arm64) test (codex-wrapper-test; 0)'
+    if [ -n "${CODEX_WRAPPER_TEST_FD:-}" ]; then
+      if ( : >&"$CODEX_WRAPPER_TEST_FD" ) 2>/dev/null; then
+        user_agent=fd-open
+      else
+        user_agent=fd-closed
+      fi
+    fi
+    result "$id" '{"userAgent":"'"$user_agent"'","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"macos"}'
     continue
   fi
 

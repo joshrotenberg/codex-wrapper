@@ -12,6 +12,36 @@ use std::time::Duration;
 
 use crate::{Codex, CodexBuilder};
 
+/// A pipe writer deliberately made inheritable for the descriptor probes.
+#[cfg(not(target_os = "fuchsia"))]
+pub(crate) fn inheritable_pipe_writer() -> std::os::fd::OwnedFd {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let (_, writer) = std::io::pipe().unwrap();
+    // Keep the probe away from Bash's low-numbered temporary descriptors.
+    // SAFETY: writer is live and fcntl returns a new descriptor on success.
+    let fd = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+    assert!(fd >= 64, "dup failed: {}", std::io::Error::last_os_error());
+    // SAFETY: the successful duplication gave us an unowned descriptor.
+    let writer = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: writer keeps fd live and F_SETFD accepts an integer flag mask.
+    let result = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, 0) };
+    assert_eq!(
+        result,
+        0,
+        "fcntl failed: {}",
+        std::io::Error::last_os_error()
+    );
+    writer
+}
+
+pub(crate) fn stdin_echo_codex() -> CodexBuilder {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-codex-echo-stdin.sh");
+    Codex::builder()
+        .binary("/bin/bash")
+        .arg(script.to_str().unwrap())
+}
+
 /// A file that the fake codex writes its PID to, cleaned up on drop.
 pub(crate) struct PidFile {
     path: PathBuf,

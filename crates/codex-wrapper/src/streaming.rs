@@ -25,7 +25,6 @@
 //! ```
 
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 use tracing::{Instrument, debug};
 
 use crate::Codex;
@@ -143,7 +142,8 @@ where
     // a cancelled stream, which is the outcome most easily missed.
     let mut outcome = crate::exec::SpanOutcome::start(span.clone());
 
-    let mut child_cmd = Command::new(&codex.binary);
+    let mut child_cmd =
+        crate::exec::child_command(&codex.binary, codex.process_group, codex.die_with_parent);
     child_cmd.args(&command_args);
     if stdin_prompt.is_some() {
         child_cmd.stdin(std::process::Stdio::piped());
@@ -152,13 +152,6 @@ where
     }
     child_cmd.stdout(std::process::Stdio::piped());
     child_cmd.stderr(std::process::Stdio::piped());
-
-    // Kill the child if this future is dropped: on timeout, on caller
-    // cancellation, or on task abort. Without this, tokio detaches the child
-    // and codex keeps running with no handle left to stop it.
-    child_cmd.kill_on_drop(true);
-    crate::exec::own_process_group(&mut child_cmd, codex.process_group);
-    crate::exec::apply_die_with_parent(&mut child_cmd, codex.die_with_parent);
 
     if let Some(dir) = &codex.working_dir {
         child_cmd.current_dir(dir);
@@ -432,6 +425,28 @@ mod tests {
             .arg(script.to_str().unwrap())
             .build()
             .expect("bash must exist")
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[tokio::test]
+    async fn streaming_marks_inherited_descriptors_close_on_exec() {
+        use crate::test_support::{inheritable_pipe_writer, stdin_echo_codex};
+        use std::os::fd::AsRawFd;
+
+        let writer = inheritable_pipe_writer();
+        let codex = stdin_echo_codex()
+            .env("CODEX_WRAPPER_TEST_FD", writer.as_raw_fd().to_string())
+            .build()
+            .unwrap();
+        let mut report = None;
+        stream_exec(&codex, &crate::ExecCommand::new("probe"), |event| {
+            if let Some(text) = event.agent_message_text() {
+                report = Some(text);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.as_deref(), Some("fd-closed"));
     }
 
     #[tokio::test]
