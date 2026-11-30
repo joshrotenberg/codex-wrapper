@@ -30,6 +30,13 @@
 #                  tell a graceful stop from a kill.
 #   ignores-eof    as `turn`, but keeps running after stdin closes, and
 #                  handles SIGTERM like `spawns-child`
+#   exit-on-eof    exits 17 when stdin closes
+#   signal-on-eof  dies from SIGUSR1 when stdin closes
+#   exit-on-term   survives stdin close, then exits from its SIGTERM trap
+#                  with FAKE_APP_SERVER_TERM_EXIT_CODE (default 17)
+#   ignores-term   survives stdin close and SIGTERM
+#   late-exit      records SIGTERM at FAKE_APP_SERVER_TERM_MARKER, and
+#                  independently waits for FAKE_APP_SERVER_EXIT_GATE to exit 17
 #   burst          as `turn`, but `thread/start` sends FAKE_APP_SERVER_BURST
 #                  (default 20) `thread/status/changed` notifications before
 #                  its answer
@@ -83,6 +90,11 @@ fi
 if [ "$mode" = spawns-child ] || [ "$mode" = ignores-eof ]; then
   trap 'touch "$CODEX_WRAPPER_TEST_PIDFILE.term"; exit 0' TERM
 fi
+case "$mode" in
+  exit-on-term) trap 'exit "${FAKE_APP_SERVER_TERM_EXIT_CODE:-17}"' TERM ;;
+  ignores-term) trap '' TERM ;;
+  late-exit) trap ': > "$FAKE_APP_SERVER_TERM_MARKER"' TERM ;;
+esac
 
 THREAD_JSON='{"id":"'$THREAD'","extra":null,"sessionId":"'$THREAD'","forkedFromId":null,"parentThreadId":null,"preview":"","ephemeral":true,"section":null,"sectionEnteredAt":null,"projectId":null,"historyMode":"legacy","modelProvider":"openai","createdAt":1790223474,"updatedAt":1790223474,"recencyAt":1790223474,"status":{"type":"idle"},"path":null,"cwd":"'$CWD'","cliVersion":"0.149.0","source":"vscode","canAcceptDirectInput":true,"threadSource":null,"agentNickname":null,"agentRole":null,"gitInfo":null,"name":null,"turns":[]}'
 
@@ -278,8 +290,16 @@ while IFS= read -r line; do
   esac
 done
 
-# stdin closed. The real server exits 0 here.
-if [ "$mode" = ignores-eof ]; then
-  wait "$child"
-fi
+# The real server exits 0 when stdin closes.
+case "$mode" in
+  ignores-eof) wait "$child" ;;
+  exit-on-eof) exit 17 ;;
+  signal-on-eof) kill -USR1 "$$" ;;
+  exit-on-term) while :; do sleep 60; done ;;
+  ignores-term) exec sleep 60 ;;
+  late-exit)
+    while [ ! -f "$FAKE_APP_SERVER_EXIT_GATE" ]; do sleep 0.01; done
+    exit 17
+    ;;
+esac
 exit 0

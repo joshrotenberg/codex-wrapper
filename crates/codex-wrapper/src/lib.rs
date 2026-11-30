@@ -267,7 +267,7 @@ pub use command::update::UpdateCommand;
 pub use command::version::VersionCommand;
 #[cfg(feature = "config")]
 pub use config::CodexConfig;
-pub use error::{Error, FailureKind, OutputStream, Result};
+pub use error::{Error, FailureKind, OutputStream, Result, ShutdownAction};
 pub use exec::CommandOutput;
 #[cfg(feature = "json")]
 pub use history::{SessionFile, SessionLog, SessionMeta, SessionQuery};
@@ -676,6 +676,12 @@ impl CodexBuilder {
     /// during shutdown is drained and discarded without extending this budget.
     /// A dropped future does not use it: `Drop` cannot wait, so it kills
     /// immediately.
+    ///
+    /// App-server shutdown waits up to this long after closing stdin. With
+    /// Unix process groups enabled, it can wait up to this long again after
+    /// sending the configured termination signal (SIGTERM by default).
+    /// Shutdown returns an error with the reaped status when the server
+    /// needs a stop signal, even if it then exits with code zero.
     #[must_use]
     pub fn termination_grace(mut self, duration: Duration) -> Self {
         self.termination_grace = Some(duration);
@@ -687,8 +693,9 @@ impl CodexBuilder {
     /// Defaults to [`TerminationSignal::Terminate`]. Use
     /// [`TerminationSignal::Interrupt`] to let the CLI handle Ctrl-C and clean
     /// up its tools. This does not guarantee cleanup of detached descendants.
-    /// The existing [`termination_grace`](Self::termination_grace) is the total
-    /// grace budget. Ignored with process groups disabled or on non-Unix.
+    /// [`termination_grace`](Self::termination_grace) controls the wait after
+    /// this signal. The signal setting is ignored with process groups disabled
+    /// or on non-Unix.
     /// Dropping a future remains an immediate hard kill.
     #[must_use]
     pub fn termination_signal(mut self, signal: TerminationSignal) -> Self {

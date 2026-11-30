@@ -3,13 +3,14 @@
 
 use std::fmt;
 use std::path::Path;
+use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
 use tokio::process::Command;
 use tracing::{Instrument, Span, debug, field, info_span};
 
 use crate::Codex;
-use crate::error::{Error, OutputStream, Result};
+use crate::error::{Error, OutputStream, Result, ShutdownAction};
 
 /// Build the span covering one invocation.
 ///
@@ -259,17 +260,144 @@ pub(crate) fn arm_and_notify(
 /// is itself gated on unix. A stub would only be dead code.
 ///
 /// Negating the pid is what makes this reach the group rather than the leader
-/// alone. Errors are ignored: the only interesting failure is that the group
-/// is already gone, which is the desired state.
+/// alone. Returns whether the OS accepted the signal.
 #[cfg(unix)]
-pub(crate) fn signal_group(pid: u32, signal: i32) {
+pub(crate) fn signal_group(pid: u32, signal: i32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
-        return;
+        return false;
     };
     // SAFETY: `kill` with a negative pid signals a process group. Callers must
     // retain ownership of the group leader until their final signal is sent.
-    unsafe {
-        libc::kill(-pid, signal);
+    unsafe { libc::kill(-pid, signal) == 0 }
+}
+
+/// Check the group leader without releasing its PID before the final signal.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "illumos",
+    target_os = "solaris",
+))]
+fn group_leader_running(pid: u32) -> std::io::Result<bool> {
+    loop {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: P_PID selects our still-owned child. WNOWAIT leaves an
+        // exited child waitable, reserving its PID and process group ID.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            // SAFETY: No pending status leaves si_pid zero. Zeroing also
+            // covers kernels that leave the buffer untouched in that case.
+            return Ok(unsafe { info.assume_init().si_pid() } == 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "illumos",
+        target_os = "solaris",
+    ))
+))]
+fn group_leader_running(_pid: u32) -> std::io::Result<bool> {
+    // Without a non-reaping check, the final exit status is the only evidence.
+    Ok(true)
+}
+
+#[cfg(test)]
+mod group_leader_probe_tests {
+    // The targets where `group_leader_running` uses `waitid`.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "illumos",
+        target_os = "solaris",
+    ))]
+    mod waitid {
+        use super::super::*;
+        use std::os::unix::process::ExitStatusExt;
+
+        #[tokio::test]
+        async fn reports_exit_without_reaping() {
+            let mut child = Command::new("sleep")
+                .arg("60")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap();
+            assert!(group_leader_running(pid).unwrap());
+
+            child.start_kill().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while group_leader_running(pid).unwrap() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the probe did not see the child exit");
+            assert!(!group_leader_running(pid).unwrap());
+
+            let status = child
+                .try_wait()
+                .unwrap()
+                .expect("the child is still waitable");
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
+
+        #[tokio::test]
+        async fn disarms_when_the_leader_is_reaped_during_the_grace_period() {
+            let mut command = Command::new("sleep");
+            command.arg("60").kill_on_drop(true);
+            own_process_group(&mut command, true);
+            let mut child = command.spawn().unwrap();
+            let mut group = GroupKillGuard::new(child.id(), crate::TerminationSignal::Terminate);
+            let mut stop = Box::pin(group.terminate(Duration::from_millis(500)));
+
+            // Poll through SIGTERM, then let a different waiter collect the
+            // status before polling the termination future again.
+            tokio::select! {
+                biased;
+                result = &mut stop => panic!("termination finished before the grace period: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .expect("the leader did not exit")
+                .unwrap();
+            assert_eq!(status.signal(), Some(libc::SIGTERM));
+
+            let error = stop.await.unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+            assert!(group.pid.is_none());
+        }
     }
 }
 
@@ -295,27 +423,45 @@ impl GroupKillGuard {
         self.pid = None;
     }
 
-    /// Ask the group to stop, then insist after `grace`.
-    ///
-    /// Async, so it can wait, which is why it cannot live in `Drop`.
     #[cfg(unix)]
-    pub(crate) async fn terminate(&mut self, grace: Duration) {
-        let Some(pid) = self.pid else {
-            return;
-        };
-        signal_group(pid, self.signal.as_raw());
-        // Keep drop cleanup armed while this await can be cancelled. Once
-        // SIGKILL is sent, disarm before the caller can reap the child.
-        tokio::time::sleep(grace).await;
-        signal_group(pid, libc::SIGKILL);
-        self.disarm();
+    fn leader_running(&mut self, pid: u32) -> std::io::Result<bool> {
+        match group_leader_running(pid) {
+            Ok(running) => Ok(running),
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                // A foreign wait can release the leader's PID. If the group
+                // emptied too, its ID can be reused. Skip further group
+                // signals, including on Drop, even if descendants may survive.
+                self.disarm();
+                Err(error)
+            }
+            // If the probe is unavailable, finish cleanup and use the reaped
+            // status to rule out a hard stop that did not end the leader.
+            Err(_) => Ok(true),
+        }
     }
 
-    /// No process groups here, so there is nothing to ask politely. The
-    /// child still dies with the dropped future via `kill_on_drop`.
-    #[cfg(not(unix))]
-    pub(crate) async fn terminate(&mut self, _grace: Duration) {
-        let _ = (self.pid.take(), self.signal);
+    /// Give the group a grace period, then kill any remaining members while
+    /// the leader still reserves the group ID. Report which signals could
+    /// have reached the leader before it exited.
+    async fn terminate(
+        &mut self,
+        grace: Duration,
+    ) -> std::io::Result<(Option<ShutdownAction>, bool)> {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            let running = self.leader_running(pid)?;
+            let soft = (signal_group(pid, self.signal.as_raw()) && running)
+                .then_some(ShutdownAction::Signal(self.signal));
+            // Keep drop cleanup armed while this await can be cancelled.
+            tokio::time::sleep(grace).await;
+            let running = self.leader_running(pid)?;
+            let hard = signal_group(pid, libc::SIGKILL) && running;
+            self.disarm();
+            return Ok((soft, hard));
+        }
+        #[cfg(not(unix))]
+        let _ = (self.pid.take(), self.signal, grace);
+        Ok((None, false))
     }
 }
 
@@ -1078,7 +1224,9 @@ where
         std::future::pending::<()>().await;
     };
     let result = tokio::select! {
-        result = terminate_and_reap(child, group, grace, working_dir) => result,
+        result = terminate_and_reap(child, group, grace) => {
+            result.map(|_| ()).map_err(|e| wait_error(e, working_dir))
+        },
         () = drain => unreachable!("the drain waits until shutdown finishes"),
     };
     #[cfg(test)]
@@ -1139,20 +1287,44 @@ pub(crate) async fn terminate_and_reap(
     child: &mut tokio::process::Child,
     group: &mut GroupKillGuard,
     grace: Duration,
-    working_dir: Option<&std::path::Path>,
-) -> Result<()> {
-    group.terminate(grace).await;
-    if child
-        .try_wait()
-        .map_err(|e| wait_error(e, working_dir))?
-        .is_none()
-        && let Err(error) = child.start_kill()
-        && error.kind() != std::io::ErrorKind::InvalidInput
+) -> std::io::Result<(ExitStatus, Option<ShutdownAction>)> {
+    let (soft, mut hard) = group.terminate(grace).await?;
+    let status = if let Some(status) = child.try_wait()? {
+        status
+    } else {
+        match child.start_kill() {
+            Ok(()) => hard = true,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+            Err(error) => return Err(error),
+        }
+        child.wait().await?
+    };
+    // A natural exit can race a successful kill syscall. The native status
+    // tells us whether the hard stop could have been what ended the child.
+    let action = if hard && hard_kill_matches(status) {
+        Some(ShutdownAction::Kill)
+    } else {
+        soft
+    };
+    Ok((status, action))
+}
+
+pub(crate) fn hard_kill_matches(status: ExitStatus) -> bool {
+    #[cfg(unix)]
     {
-        return Err(wait_error(error, working_dir));
+        use std::os::unix::process::ExitStatusExt;
+        status.signal() == Some(libc::SIGKILL)
     }
-    child.wait().await.map_err(|e| wait_error(e, working_dir))?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        // Both std::process::Child::kill and the app-server kill switch use 1.
+        status.code() == Some(1)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = status;
+        true
+    }
 }
 
 fn wait_error(error: std::io::Error, working_dir: Option<&std::path::Path>) -> Error {

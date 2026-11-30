@@ -1064,6 +1064,11 @@ while let Some(message) = server.next_message().await? {
 server.shutdown().await?;
 ```
 
+A forced stop now returns `Error::AppServerForcedShutdown` even if the server exits with code
+zero. The server has exited and been reaped. Match
+`Error::AppServerForcedShutdown { action, status, .. }` to see the stop action and reaped status.
+An `Ok(())` for an owned server means it exited cleanly without needing a stop signal itself.
+
 The steered text reaches the model at the next item boundary, so a long tool call delays it.
 Requests the server sends back, such as approvals, arrive from `next_message` as
 `ServerMessage::Request` and must be answered with `respond` or `respond_error`, or the turn waits.

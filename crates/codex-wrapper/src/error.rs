@@ -1,6 +1,8 @@
 //! Error types for `codex-wrapper`.
 
 use std::path::PathBuf;
+#[cfg(feature = "app-server")]
+use std::process::ExitStatus;
 
 /// Which of a child's captured streams an [`Error::OutputLimitExceeded`]
 /// refers to.
@@ -17,6 +19,31 @@ impl std::fmt::Display for OutputStream {
         f.write_str(match self {
             Self::Stdout => "stdout",
             Self::Stderr => "stderr",
+        })
+    }
+}
+
+/// The strongest stop action used on the owned child during app-server shutdown.
+///
+/// Today, only app-server shutdown reports this action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ShutdownAction {
+    /// The wrapper sent the configured Unix termination signal. The child
+    /// may have handled or ignored it before exiting.
+    Signal(crate::TerminationSignal),
+    /// The wrapper used the hard stop, SIGKILL on Unix or direct process
+    /// termination on other platforms.
+    Kill,
+}
+
+impl std::fmt::Display for ShutdownAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Signal(crate::TerminationSignal::Terminate) => "SIGTERM",
+            Self::Signal(crate::TerminationSignal::Interrupt) => "SIGINT",
+            Self::Kill if cfg!(unix) => "SIGKILL",
+            Self::Kill => "process termination",
         })
     }
 }
@@ -179,6 +206,41 @@ pub enum Error {
         grace_seconds: u64,
     },
 
+    /// The wrapper intervened to stop its owned app-server process.
+    ///
+    /// The server has exited and been reaped. Treat the server as stopped,
+    /// with an unclean shutdown even if the status is successful. Processes
+    /// the server started in other process groups may survive.
+    #[cfg(feature = "app-server")]
+    #[non_exhaustive]
+    #[error(
+        "codex app-server forced shutdown used {action} (collected {status}){}",
+        stderr_suffix(stderr)
+    )]
+    AppServerForcedShutdown {
+        /// The strongest stop action used on the server itself. Group
+        /// cleanup may also send SIGKILL after the server has exited.
+        action: ShutdownAction,
+        /// The native status collected when the owned server was reaped.
+        status: ExitStatus,
+        /// The server's final stderr summary, if available.
+        stderr: String,
+    },
+
+    /// The owned app-server died from a signal without wrapper intervention.
+    #[cfg(feature = "app-server")]
+    #[non_exhaustive]
+    #[error(
+        "codex app-server exited after a signal ({status}){}",
+        stderr_suffix(stderr)
+    )]
+    AppServerSignaled {
+        /// The native status, including the signal on Unix.
+        status: ExitStatus,
+        /// The server's final stderr summary, if available.
+        stderr: String,
+    },
+
     /// JSON parsing failed.
     #[cfg(feature = "json")]
     #[error("json parse error: {message}")]
@@ -320,6 +382,15 @@ fn first_line(message: &str) -> &str {
         .unwrap_or(message)
 }
 
+#[cfg(feature = "app-server")]
+fn stderr_suffix(stderr: &str) -> String {
+    if stderr.is_empty() {
+        String::new()
+    } else {
+        format!("\nstderr: {stderr}")
+    }
+}
+
 /// The class of a failed command, for matching without destructuring.
 ///
 /// Returned by [`Error::failure_kind`].
@@ -364,8 +435,8 @@ impl Error {
     /// The error to return for a run stopped with `reason`, given how cleanup
     /// of its process went.
     ///
-    /// Every path that stops a child before returning goes through here, so
-    /// a failed cleanup cannot be reported as the bare stop reason.
+    /// Buffered and streaming exec use this to preserve the original stop
+    /// reason alongside a cleanup failure.
     pub(crate) fn after_cleanup(reason: Error, cleanup: Result<()>) -> Self {
         match cleanup {
             Ok(()) => reason,
@@ -378,8 +449,8 @@ impl Error {
 
     /// Build an error from a failed command, classifying it by stderr.
     ///
-    /// Every non-zero exit in this crate goes through here, so a caller can
-    /// branch on the class rather than substring-matching stderr themselves.
+    /// Ordinary non-zero exits go through here, so a caller can branch on
+    /// the class rather than substring-matching stderr themselves.
     /// An unrecognized failure stays [`Error::CommandFailed`] with its output
     /// intact, so classification never loses information.
     ///
@@ -456,6 +527,10 @@ impl Error {
     /// Classification moved some failures off [`Error::CommandFailed`], so
     /// anything reading an exit code should read it here rather than matching
     /// that one variant.
+    ///
+    /// An app-server forced shutdown can return `Some(0)` if the child
+    /// responded to a stop action by exiting with code zero. A signal death
+    /// reported by app-server shutdown has no numeric exit code.
     #[must_use]
     pub fn exit_code(&self) -> Option<i32> {
         match self {
@@ -464,6 +539,8 @@ impl Error {
             | Error::Config { exit_code, .. }
             | Error::NotTrustedDirectory { exit_code, .. }
             | Error::SessionNotFound { exit_code, .. } => Some(*exit_code),
+            #[cfg(feature = "app-server")]
+            Error::AppServerForcedShutdown { status, .. } => status.code(),
             _ => None,
         }
     }
