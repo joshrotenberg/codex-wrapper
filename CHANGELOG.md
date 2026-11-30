@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.0] - 2026-11-30
+
+### Bug Fixes
+
+- Mark inherited descriptors close-on-exec in the child before exec 
+- *(app-server)* [**breaking**] Report a forced stop and the exit status from shutdown 
+
+
+
 ## [0.4.9] - 2026-11-09
 
 ### Bug Fixes
