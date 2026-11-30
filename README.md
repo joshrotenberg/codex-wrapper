@@ -68,6 +68,7 @@ Options:
 - `binary()` -- path to `codex` binary (auto-detected via `PATH` by default)
 - `working_dir()` -- working directory for commands
 - `env()` / `envs()` -- environment variables
+- `env_remove(name)` -- remove one variable from child processes
 - `clear_env()` -- clear inherited variables before applying `env()` / `envs()`
 - `timeout_secs()` / `timeout()` -- command timeout
 - `config()` -- global config overrides (`-c key=value`)
@@ -91,6 +92,9 @@ let codex = Codex::builder()
     ])
     .build()?;
 ```
+
+For each name, the last call to `env()`, `envs()`, or `env_remove()` wins.
+Other inherited values pass through unchanged, including non-UTF-8 values.
 
 `clear_env()` is call-order independent, so explicit entries survive whether
 they are added before or after it. `config()` and `auth_status()` use the same

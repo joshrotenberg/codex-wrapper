@@ -85,6 +85,7 @@
 //! # Child Environment Policy
 //!
 //! Child processes inherit the wrapper process's environment by default.
+//! [`CodexBuilder::env_remove`] excludes a single variable from inheritance.
 //! [`CodexBuilder::clear_env`] opts into clearing that environment before
 //! applying entries from [`CodexBuilder::env`] and [`CodexBuilder::envs`].
 //! The setting controls the direct child's environment, not same-user access
@@ -334,6 +335,32 @@ impl TerminationSignal {
     }
 }
 
+// An absent key inherits. An explicit None suppresses inheritance for that key.
+type EnvironmentOverrides = HashMap<String, Option<String>>;
+
+#[cfg(windows)]
+fn windows_env_key<'a>(env: &'a EnvironmentOverrides, key: &'a str) -> &'a str {
+    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+    // Match the case-insensitive ordinal comparison used by std::process::Command.
+    let wide_key: Vec<_> = key.encode_utf16().collect();
+    env.keys()
+        .find(|name| {
+            let wide_name: Vec<_> = name.encode_utf16().collect();
+            // SAFETY: both UTF-16 buffers are live for the supplied lengths.
+            unsafe {
+                CompareStringOrdinal(
+                    wide_name.as_ptr(),
+                    i32::try_from(wide_name.len()).expect("environment name too long"),
+                    wide_key.as_ptr(),
+                    i32::try_from(wide_key.len()).expect("environment name too long"),
+                    1,
+                ) == CSTR_EQUAL
+            }
+        })
+        .map_or(key, String::as_str)
+}
+
 /// Shared Codex CLI client configuration.
 ///
 /// Holds the binary path, working directory, environment variables, global
@@ -355,7 +382,7 @@ impl TerminationSignal {
 pub struct Codex {
     pub(crate) binary: PathBuf,
     pub(crate) working_dir: Option<PathBuf>,
-    pub(crate) env: HashMap<String, String>,
+    pub(crate) env: EnvironmentOverrides,
     pub(crate) clear_env: bool,
     pub(crate) global_args: Vec<String>,
     pub(crate) timeout: Option<Duration>,
@@ -414,7 +441,8 @@ impl Codex {
     ///
     /// Honors a `CODEX_HOME` set on this client via
     /// [`env`](CodexBuilder::env), falling back to the process environment
-    /// unless [`clear_env`](CodexBuilder::clear_env) was selected.
+    /// unless the variable was removed with [`env_remove`](CodexBuilder::env_remove)
+    /// or inheritance was cleared with [`clear_env`](CodexBuilder::clear_env).
     /// See [`crate::auth`] for what the strategies mean and how they were
     /// determined.
     ///
@@ -440,13 +468,14 @@ impl Codex {
     /// preflight cannot report credentials or config excluded from the child.
     #[cfg(any(feature = "json", feature = "config"))]
     fn environment_value(&self, key: &str) -> Option<String> {
-        self.env.get(key).cloned().or_else(|| {
-            if self.clear_env {
-                None
-            } else {
-                std::env::var(key).ok()
-            }
-        })
+        #[cfg(windows)]
+        let key = windows_env_key(&self.env, key);
+
+        match self.env.get(key) {
+            Some(value) => value.clone(),
+            None if self.clear_env => None,
+            None => std::env::var(key).ok(),
+        }
     }
 
     pub async fn cli_version(&self) -> Result<CliVersion> {
@@ -578,7 +607,7 @@ fn warn_on_drift(status: &CliVersionStatus) {
 pub struct CodexBuilder {
     binary: Option<PathBuf>,
     working_dir: Option<PathBuf>,
-    env: HashMap<String, String>,
+    env: EnvironmentOverrides,
     clear_env: bool,
     global_args: Vec<String>,
     timeout: Option<Duration>,
@@ -620,9 +649,8 @@ impl CodexBuilder {
 
     /// Set a single environment variable for child processes.
     #[must_use]
-    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.env.insert(key.into(), value.into());
-        self
+    pub fn env(self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.with_env_override(key.into(), Some(value.into()))
     }
 
     /// Set multiple environment variables for child processes.
@@ -632,8 +660,25 @@ impl CodexBuilder {
         vars: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
     ) -> Self {
         for (key, value) in vars {
-            self.env.insert(key.into(), value.into());
+            self = self.env(key, value);
         }
+        self
+    }
+
+    /// Remove one variable from the child environment. Other variables continue
+    /// to be inherited unless [`clear_env`](Self::clear_env) is also used.
+    ///
+    /// The last call to `env_remove`, [`env`](Self::env), or [`envs`](Self::envs)
+    /// for the same name wins.
+    #[must_use]
+    pub fn env_remove(self, name: impl Into<String>) -> Self {
+        self.with_env_override(name.into(), None)
+    }
+
+    fn with_env_override(mut self, key: String, value: Option<String>) -> Self {
+        #[cfg(windows)]
+        let key = windows_env_key(&self.env, &key).to_owned();
+        self.env.insert(key, value);
         self
     }
 
@@ -898,7 +943,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(codex.binary, PathBuf::from("/usr/local/bin/codex"));
-        assert_eq!(codex.env.get("FOO").unwrap(), "bar");
+        assert_eq!(codex.env["FOO"].as_deref(), Some("bar"));
         assert!(!codex.clear_env);
         assert_eq!(codex.timeout, Some(Duration::from_secs(60)));
         assert_eq!(codex.termination_signal, TerminationSignal::Terminate);
@@ -916,14 +961,8 @@ mod tests {
             .unwrap();
 
         assert!(codex.clear_env);
-        assert_eq!(
-            codex.env.get("BEFORE_CLEAR").map(String::as_str),
-            Some("one")
-        );
-        assert_eq!(
-            codex.env.get("AFTER_CLEAR").map(String::as_str),
-            Some("two")
-        );
+        assert_eq!(codex.env["BEFORE_CLEAR"].as_deref(), Some("one"));
+        assert_eq!(codex.env["AFTER_CLEAR"].as_deref(), Some("two"));
     }
 
     #[test]
@@ -968,6 +1007,25 @@ mod tests {
             explicit.environment_value("PATH").as_deref(),
             Some("/intentional/bin")
         );
+    }
+
+    #[cfg(all(windows, any(feature = "json", feature = "config")))]
+    #[test]
+    fn environment_override_names_are_case_insensitive_on_windows() {
+        let client = Codex::builder()
+            .binary("unused")
+            .env("MixedCase", "first")
+            .env_remove("MIXEDCASE")
+            .envs([("mixedcase", "last")])
+            .env("Other", "first")
+            .env_remove("other")
+            .build()
+            .unwrap();
+        assert_eq!(
+            client.environment_value("MixedCase").as_deref(),
+            Some("last")
+        );
+        assert_eq!(client.environment_value("OTHER"), None);
     }
 
     #[test]

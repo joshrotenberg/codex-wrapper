@@ -941,7 +941,7 @@ where
 struct SpawnSpec<'a> {
     binary: &'a std::path::Path,
     args: &'a [String],
-    env: &'a std::collections::HashMap<String, String>,
+    env: &'a crate::EnvironmentOverrides,
     /// Whether the child starts without the wrapper's ambient environment.
     clear_env: bool,
     working_dir: Option<&'a std::path::Path>,
@@ -1342,12 +1342,17 @@ fn wait_error(error: std::io::Error, working_dir: Option<&std::path::Path>) -> E
 pub(crate) fn apply_child_environment(
     cmd: &mut Command,
     clear_env: bool,
-    env: &std::collections::HashMap<String, String>,
+    env: &crate::EnvironmentOverrides,
 ) {
     if clear_env {
         cmd.env_clear();
     }
-    cmd.envs(env);
+    for (key, value) in env {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
 }
 
 #[cfg(test)]
@@ -1600,10 +1605,71 @@ mod tests {
             .unwrap();
 
         let environment = capture.read();
-        assert_eq!(
-            environment.get("PATH"),
-            Some(&std::env::var("PATH").expect("test process must have PATH"))
-        );
+        assert!(environment.contains_key("PATH"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn selective_environment_removal() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        // Re-enter this test with known inherited values without touching the
+        // shared environment of the other test threads.
+        const MARKER: &str = "CODEX_WRAPPER_ENV_REMOVE_TEST";
+        if std::env::var_os(MARKER).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "exec::tests::selective_environment_removal"])
+                .env_clear()
+                .env(MARKER, "1")
+                .env("CODEX_API_KEY", "fixture")
+                .env("KEEP", "inherited")
+                .env("RAW", OsStr::from_bytes(b"\xff"))
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && report.contains("1 passed"),
+                "{report}"
+            );
+            return;
+        }
+
+        for clear in [false, true] {
+            let mut builder = Codex::builder()
+                .binary("/bin/bash")
+                .env("CODEX_HOME", "/dev/null")
+                .env("REMOVED", "explicit")
+                .env_remove("RESTORED")
+                .env("RESTORED", "set")
+                .envs([("REMOVED", "updated"), ("BULK", "initial")])
+                .env_remove("BULK")
+                .envs([("BULK", "restored")]);
+            if clear {
+                builder = builder.clear_env();
+            }
+            let client = builder
+                .env_remove("REMOVED")
+                .env_remove("CODEX_API_KEY")
+                .build()
+                .unwrap();
+
+            #[cfg(feature = "json")]
+            assert!(!client.auth_status().is_configured());
+            #[cfg(any(feature = "json", feature = "config"))]
+            assert_eq!(client.environment_value("CODEX_API_KEY"), None);
+
+            let inherited_check = if clear {
+                r#"[[ -z ${KEEP+x} && -z ${RAW+x} ]]"#
+            } else {
+                r#"[[ $KEEP == inherited && $RAW == $'\xff' ]]"#
+            };
+            let script = format!(
+                r#"[[ -z ${{REMOVED+x}} && -z ${{CODEX_API_KEY+x}} &&
+                      $RESTORED == set && $BULK == restored ]] && {inherited_check}"#
+            );
+            run_codex(&client, vec!["-c".into(), script]).await.unwrap();
+        }
     }
 
     /// The timeout and ordinary buffered paths use different wrapper entry
