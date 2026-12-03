@@ -210,7 +210,7 @@ impl SessionEntry {
                 call_id: string("call_id"),
                 name,
                 namespace: string("namespace"),
-                input: payload.get(input)?.clone(),
+                input: payload.get(input).cloned().unwrap_or_default(),
             })
         };
         let result = |output: &str| {
@@ -299,6 +299,9 @@ pub enum SessionRecord {
         text: String,
     },
     /// A tool call by the model.
+    ///
+    /// `local_shell_call` and `image_generation_call` are not typed, because
+    /// there is no captured sample of them.
     #[non_exhaustive]
     ToolCall {
         /// Matches the [`ToolResult`](Self::ToolResult). A web search has
@@ -927,6 +930,17 @@ mod tests {
                 "{version}"
             );
         }
+    }
+
+    /// The CLI leaves `action` out when the provider did not send one.
+    #[test]
+    fn a_web_search_without_an_action_is_still_a_call() {
+        let line = br#"{"type":"response_item","payload":{"type":"web_search_call"}}"#;
+        let record = values(line).map(entry).next().unwrap().record();
+        assert!(matches!(
+            record,
+            Some(SessionRecord::ToolCall { name, input: Value::Null, .. }) if name == "web_search"
+        ));
     }
 
     #[test]
