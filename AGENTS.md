@@ -81,7 +81,8 @@ config key to a builder means adding it to the contract check **in the same chan
 
 **`TESTED_CLI_VERSION_MIN` / `MAX`** in `src/version.rs` declare the tested range. A unit test
 asserts the CI matrix in `.github/workflows/ci.yml` contains both bounds, so bumping one without
-the other fails. `contract-latest.yml` additionally runs the contract check against `@latest`
+the other fails. A new bound also needs a captured rollout, see
+`crates/codex-wrapper/tests/history/README.md`. `contract-latest.yml` additionally runs the contract check against `@latest`
 weekly, non-blocking, so upstream removals surface before a user reports them.
 
 ## Never invent a schema
