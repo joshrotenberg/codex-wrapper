@@ -18,7 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["json"]
-json = ["serde_json"]
+json = ["serde_json", "dep:ruzstd"]
 # Read-side access to ~/.codex/config.toml. Optional so the default
 # dependency list stays short: a caller that never reads config pays nothing.
 config = ["dep:toml"]
@@ -30,6 +30,7 @@ app-server = ["json", "tokio/rt", "tokio/sync", "tokio/net", "dep:tokio-tungsten
 [dependencies]
 serde = { workspace = true }
 serde_json = { version = "1", optional = true }
+ruzstd = { version = "0.9", optional = true, default-features = false, features = ["std"] }
 toml = { version = "1", optional = true, default-features = false, features = ["parse", "serde", "std"] }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["process", "time", "io-util", "macros"] }

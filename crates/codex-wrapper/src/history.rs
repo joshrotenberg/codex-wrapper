@@ -13,6 +13,9 @@
 //! A reverted thread's file is named `rollout-<ISO8601>-<uuid>_<uuid>.jsonl`:
 //! the thread id, then the id of that rollout.
 //!
+//! The CLI compresses older sessions to `.jsonl.zst`, and restores the plain
+//! file when one is resumed. Either path reads whichever of the two exists.
+//!
 //! The date partitioning is why [`SessionQuery::after`] and
 //! [`SessionQuery::before`] are cheap: they filter directories, without opening
 //! a file.
@@ -73,6 +76,31 @@
 //! used failed offline turns and do not qualify every item kind or history
 //! recovery scenario. Versioned fixture provenance ships in `tests/history/`.
 //!
+//! # Following a live session
+//!
+//! [`read_from`] continues from a [`Position`], and [`SessionEntry::record`]
+//! gives typed access to the entries it returns.
+//!
+//! ```no_run
+//! use codex_wrapper::history::{self, Continuation, Position, SessionRecord};
+//!
+//! # fn example(path: &std::path::Path, mut position: Position) -> codex_wrapper::Result<()> {
+//! match history::read_from(path, &position)? {
+//!     Continuation::Continued { entries, position: next } => {
+//!         for entry in &entries {
+//!             if let Some(SessionRecord::Prompt { text, .. }) = entry.record() {
+//!                 println!("{text}");
+//!             }
+//!         }
+//!         position = next;
+//!     }
+//!     // Not the file that was being followed, so start again.
+//!     Continuation::Truncated | Continuation::Replaced => position = Position::default(),
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Example
 //!
 //! ```no_run
@@ -87,14 +115,20 @@
 //! # }
 //! ```
 
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+use ruzstd::decoding::StreamingDecoder;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::{Error, Result};
 
 /// A rollout file on disk, identified without opening it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionFile {
-    /// Full path to the `.jsonl` file.
+    /// Full path to the `.jsonl` or `.jsonl.zst` file.
     pub path: PathBuf,
     /// The session id, taken from the filename.
     ///
@@ -138,7 +172,7 @@ pub struct SessionMeta {
     /// Git metadata, when recorded.
     pub git: Option<GitMeta>,
     /// The metadata object as written, including keys not named above.
-    pub raw: serde_json::Value,
+    pub raw: Value,
 }
 
 /// One line of a session log.
@@ -154,7 +188,7 @@ pub struct SessionEntry {
     /// The payload, or the whole line for a legacy entry.
     ///
     /// Modern envelope extensions, such as paginated `ordinal`, are not retained.
-    pub payload: serde_json::Value,
+    pub payload: Value,
 }
 
 impl SessionEntry {
@@ -166,6 +200,184 @@ impl SessionEntry {
     pub fn payload_type(&self) -> Option<&str> {
         self.payload.get("type")?.as_str()
     }
+
+    /// What this entry means, or `None` for one this crate does not type.
+    ///
+    /// Always `None` for a legacy line without an envelope.
+    #[must_use]
+    pub fn record(&self) -> Option<SessionRecord> {
+        let payload = &self.payload;
+        let string = |key: &str| payload.get(key)?.as_str().map(str::to_string);
+        let call = |name: String, input: &str| {
+            Some(SessionRecord::ToolCall {
+                call_id: string("call_id"),
+                name,
+                namespace: string("namespace"),
+                input: payload.get(input).cloned().unwrap_or_default(),
+            })
+        };
+        let result = |output: &str| {
+            Some(SessionRecord::ToolResult {
+                call_id: string("call_id"),
+                output: payload.get(output)?.clone(),
+            })
+        };
+
+        match (self.entry_type.as_deref()?, self.payload_type()) {
+            ("session_meta", _) => Some(SessionRecord::Meta(Box::new(parse_meta(payload)))),
+            ("turn_context", _) => Some(SessionRecord::TurnContext {
+                turn_id: string("turn_id"),
+                cwd: string("cwd").map(PathBuf::from),
+                model: string("model"),
+            }),
+            // A prompt is also written as a `response_item` message with the
+            // user role, but so is the context the CLI adds by itself.
+            ("event_msg", Some("user_message")) => Some(SessionRecord::Prompt {
+                turn_id: None,
+                text: string("message")?,
+            }),
+            ("event_msg", Some("item_completed")) => {
+                let item = payload.get("item")?;
+                if item.get("type")? != "UserMessage" {
+                    return None;
+                }
+                let parts = item.get("content")?.as_array()?;
+                Some(SessionRecord::Prompt {
+                    turn_id: string("turn_id"),
+                    text: parts
+                        .iter()
+                        .filter_map(|part| part.get("text")?.as_str())
+                        .collect(),
+                })
+            }
+            ("event_msg", Some("task_complete")) => Some(SessionRecord::TurnComplete {
+                turn_id: string("turn_id"),
+                last_agent_message: string("last_agent_message"),
+                error: payload
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            }),
+            ("event_msg", Some("turn_aborted")) => Some(SessionRecord::TurnAborted {
+                turn_id: string("turn_id"),
+                reason: string("reason"),
+            }),
+            ("response_item", Some("function_call")) => call(string("name")?, "arguments"),
+            ("response_item", Some("custom_tool_call")) => call(string("name")?, "input"),
+            ("response_item", Some("tool_search_call")) => call("tool_search".into(), "arguments"),
+            ("response_item", Some("web_search_call")) => call("web_search".into(), "action"),
+            ("response_item", Some("function_call_output" | "custom_tool_call_output")) => {
+                result("output")
+            }
+            ("response_item", Some("tool_search_output")) => result("tools"),
+            _ => None,
+        }
+    }
+}
+
+/// What a [`SessionEntry`] means.
+///
+/// The entry keeps the payload as written, for fields not named here.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum SessionRecord {
+    /// Session metadata. The first line of a session.
+    Meta(Box<SessionMeta>),
+    /// The settings a turn runs with.
+    #[non_exhaustive]
+    TurnContext {
+        /// The turn.
+        turn_id: Option<String>,
+        /// Working directory of the turn.
+        cwd: Option<PathBuf>,
+        /// Model of the turn.
+        model: Option<String>,
+    },
+    /// A message from the user.
+    #[non_exhaustive]
+    Prompt {
+        /// The turn it belongs to. Not recorded in `legacy` history mode.
+        turn_id: Option<String>,
+        /// The text, without images or other attachments.
+        text: String,
+    },
+    /// A tool call by the model.
+    ///
+    /// `local_shell_call` and `image_generation_call` are not typed, because
+    /// there is no captured sample of them.
+    #[non_exhaustive]
+    ToolCall {
+        /// Matches the [`ToolResult`](Self::ToolResult). A web search has
+        /// neither.
+        call_id: Option<String>,
+        /// Tool name.
+        name: String,
+        /// Where the tool comes from, such as an MCP server.
+        namespace: Option<String>,
+        /// The input as written. A function call has a string that contains
+        /// JSON.
+        input: Value,
+    },
+    /// The result of a tool call.
+    #[non_exhaustive]
+    ToolResult {
+        /// The call this answers.
+        call_id: Option<String>,
+        /// The output as written: a string, or an array of content parts.
+        output: Value,
+    },
+    /// A turn ended by itself.
+    #[non_exhaustive]
+    TurnComplete {
+        /// The turn.
+        turn_id: Option<String>,
+        /// The final answer.
+        last_agent_message: Option<String>,
+        /// Why the turn failed, if it did.
+        error: Option<String>,
+    },
+    /// A turn was interrupted.
+    #[non_exhaustive]
+    TurnAborted {
+        /// The turn.
+        turn_id: Option<String>,
+        /// The reason, such as `interrupted`.
+        reason: Option<String>,
+    },
+}
+
+/// How far a session log has been read. The default is the start.
+///
+/// Serialize it to continue in another process.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Position {
+    offset: u64,
+    fingerprint: u64,
+}
+
+impl Position {
+    /// Bytes read so far, counted without compression.
+    #[must_use]
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+}
+
+/// What [`read_from`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Continuation {
+    /// The log continues from the given position.
+    Continued {
+        /// New entries, which may be none. Unlike [`SessionLog::entries`],
+        /// they include the metadata line.
+        entries: Vec<SessionEntry>,
+        /// Where to continue.
+        position: Position,
+    },
+    /// The log is now shorter than the given position.
+    Truncated,
+    /// The log no longer has the content that was read before.
+    Replaced,
 }
 
 /// A parsed session log.
@@ -253,8 +465,9 @@ pub fn list_in(codex_home: impl AsRef<Path>, query: &SessionQuery) -> Result<Vec
             let Some(id) = session_id_from_path(&path) else {
                 continue;
             };
-            // `read` cannot decompress these.
-            if path.extension().is_some_and(|ext| ext == "zst") {
+            // Both files exist while the CLI compresses or restores a session.
+            if path.extension().is_some_and(|ext| ext == "zst") && path.with_extension("").exists()
+            {
                 continue;
             }
             if let Some(wanted) = &query.cwd
@@ -275,55 +488,21 @@ pub fn list_in(codex_home: impl AsRef<Path>, query: &SessionQuery) -> Result<Vec
 /// Read and parse one session log.
 pub fn read(path: impl AsRef<Path>) -> Result<SessionLog> {
     let path = path.as_ref();
-    let contents = std::fs::read_to_string(path).map_err(|e| Error::Io {
-        message: format!("failed to read {}: {e}", path.display()),
-        source: e,
-        working_dir: None,
-    })?;
+    let mut contents = Vec::new();
+    open(path)
+        .and_then(|log| log.reader()?.read_to_end(&mut contents))
+        .map_err(|e| read_error(path, e))?;
 
     let mut meta = None;
     let mut entries = Vec::new();
 
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        // A line that will not parse is skipped rather than failing the read.
-        // These files are appended to by a long-running process and a
-        // truncated tail should not cost the caller the rest of the session.
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-
-        match envelope(&value) {
-            Some((timestamp, entry_type, payload)) => {
-                if entry_type == "session_meta" && meta.is_none() {
-                    meta = Some(parse_meta(payload));
-                    continue;
-                }
-                entries.push(SessionEntry {
-                    timestamp: timestamp.map(str::to_string),
-                    entry_type: Some(entry_type.to_string()),
-                    payload: payload.clone(),
-                });
-            }
-            None => {
-                // Legacy: no envelope. The first such line is the metadata,
-                // recognised by carrying an id and no record type of its own.
-                if meta.is_none() && value.get("id").is_some() && value.get("type").is_none() {
-                    meta = Some(parse_meta(&value));
-                    continue;
-                }
-                entries.push(SessionEntry {
-                    timestamp: value
-                        .get("timestamp")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    entry_type: None,
-                    payload: value,
-                });
-            }
+    for value in values(&contents) {
+        if meta.is_none()
+            && let Some(found) = metadata(&value)
+        {
+            meta = Some(parse_meta(found));
+        } else {
+            entries.push(entry(value));
         }
     }
 
@@ -334,25 +513,171 @@ pub fn read(path: impl AsRef<Path>) -> Result<SessionLog> {
     })
 }
 
+/// Read the entries written to a session log since `position`.
+///
+/// An incomplete last line is left for the next call. Compressing or restoring
+/// a session does not affect its position. A compressed log is decompressed
+/// from the start on every call.
+///
+/// A replaced log is found by comparing up to 4 KiB at the start and before the
+/// position, so a change between those is not reported.
+pub fn read_from(path: impl AsRef<Path>, position: &Position) -> Result<Continuation> {
+    let path = path.as_ref();
+    open(path)
+        .and_then(|log| match log {
+            Log::Plain(file) => continue_from(file, position),
+            Log::Compressed(_) => {
+                let mut contents = Vec::new();
+                log.reader()?.read_to_end(&mut contents)?;
+                continue_from(Cursor::new(contents), position)
+            }
+        })
+        .map_err(|e| read_error(path, e))
+}
+
+fn continue_from(mut log: impl Read + Seek, position: &Position) -> io::Result<Continuation> {
+    if log.seek(SeekFrom::End(0))? < position.offset {
+        return Ok(Continuation::Truncated);
+    }
+    if position.offset > 0 && fingerprint(&mut log, position.offset)? != position.fingerprint {
+        return Ok(Continuation::Replaced);
+    }
+
+    let mut contents = Vec::new();
+    log.seek(SeekFrom::Start(position.offset))?;
+    log.read_to_end(&mut contents)?;
+    let Some(end) = contents.iter().rposition(|byte| *byte == b'\n') else {
+        return Ok(Continuation::Continued {
+            entries: Vec::new(),
+            position: position.clone(),
+        });
+    };
+    let complete = &contents[..=end];
+    let offset = position.offset + complete.len() as u64;
+    Ok(Continuation::Continued {
+        entries: values(complete).map(entry).collect(),
+        position: Position {
+            offset,
+            fingerprint: fingerprint(&mut log, offset)?,
+        },
+    })
+}
+
+/// FNV-1a of the bytes at the start of a log and those before `offset`.
+///
+/// Positions are saved, so this has to give the same value in every release.
+/// `DefaultHasher` does not promise that.
+fn fingerprint(log: &mut (impl Read + Seek), offset: u64) -> io::Result<u64> {
+    let window = offset.min(4096);
+    let mut bytes = Vec::new();
+    for start in [0, offset - window] {
+        log.seek(SeekFrom::Start(start))?;
+        log.by_ref().take(window).read_to_end(&mut bytes)?;
+    }
+    Ok(bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    }))
+}
+
+enum Log {
+    Plain(File),
+    Compressed(File),
+}
+
+impl Log {
+    fn reader(self) -> io::Result<Box<dyn Read>> {
+        Ok(match self {
+            Self::Plain(file) => Box::new(file),
+            Self::Compressed(file) => {
+                Box::new(StreamingDecoder::new(BufReader::new(file)).map_err(io::Error::other)?)
+            }
+        })
+    }
+}
+
+/// Open a log under either of its two names.
+fn open(path: &Path) -> io::Result<Log> {
+    let plain = match path.to_str().and_then(|path| path.strip_suffix(".zst")) {
+        Some(plain) => PathBuf::from(plain),
+        None => path.to_path_buf(),
+    };
+    let mut compressed = plain.clone().into_os_string();
+    compressed.push(".zst");
+
+    let missing = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    match File::open(&plain) {
+        Err(e) if missing(&e) => match File::open(compressed) {
+            // Restored between the two attempts. The CLI writes the new file
+            // before it removes the old one.
+            Err(e) if missing(&e) => File::open(&plain).map(Log::Plain),
+            file => file.map(Log::Compressed),
+        },
+        file => file.map(Log::Plain),
+    }
+}
+
+fn read_error(path: &Path, source: io::Error) -> Error {
+    Error::Io {
+        message: format!("failed to read {}: {source}", path.display()),
+        source,
+        working_dir: None,
+    }
+}
+
+/// The JSON value of each line.
+///
+/// A line that will not parse is skipped rather than failing the read. These
+/// files are appended to by a long-running process and a truncated tail should
+/// not cost the caller the rest of the session.
+fn values(contents: &[u8]) -> impl Iterator<Item = Value> {
+    contents
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+}
+
+/// The metadata object, if the line holds one.
+///
+/// A legacy metadata line is recognised by carrying an id and no record type of
+/// its own.
+fn metadata(value: &Value) -> Option<&Value> {
+    match envelope(value) {
+        Some((_, entry_type, payload)) => (entry_type == "session_meta").then_some(payload),
+        None => (value.get("id").is_some() && value.get("type").is_none()).then_some(value),
+    }
+}
+
+fn entry(value: Value) -> SessionEntry {
+    match envelope(&value) {
+        Some((timestamp, entry_type, payload)) => SessionEntry {
+            timestamp: timestamp.map(str::to_string),
+            entry_type: Some(entry_type.to_string()),
+            payload: payload.clone(),
+        },
+        None => SessionEntry {
+            timestamp: value
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            entry_type: None,
+            payload: value,
+        },
+    }
+}
+
 /// `(timestamp, type, payload)` for a modern envelope, `None` for a legacy
 /// line.
-fn envelope(value: &serde_json::Value) -> Option<(Option<&str>, &str, &serde_json::Value)> {
+fn envelope(value: &Value) -> Option<(Option<&str>, &str, &Value)> {
     let payload = value.get("payload")?;
     let entry_type = value.get("type")?.as_str()?;
     Some((
-        value.get("timestamp").and_then(serde_json::Value::as_str),
+        value.get("timestamp").and_then(Value::as_str),
         entry_type,
         payload,
     ))
 }
 
-fn parse_meta(value: &serde_json::Value) -> SessionMeta {
-    let string = |key: &str| {
-        value
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-    };
+fn parse_meta(value: &Value) -> SessionMeta {
+    let string = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
     SessionMeta {
         id: string("id").or_else(|| string("session_id")),
         timestamp: string("timestamp"),
@@ -361,11 +686,7 @@ fn parse_meta(value: &serde_json::Value) -> SessionMeta {
         originator: string("originator"),
         source: string("source"),
         git: value.get("git").and_then(|git| {
-            let get = |key: &str| {
-                git.get(key)
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
-            };
+            let get = |key: &str| git.get(key).and_then(Value::as_str).map(str::to_string);
             let meta = GitMeta {
                 commit_hash: get("commit_hash"),
                 branch: get("branch"),
@@ -424,17 +745,18 @@ fn session_id_from_path(path: &Path) -> Option<String> {
 
 /// Whether a session's metadata records it as having run in `wanted`.
 fn session_ran_in(path: &Path, wanted: &Path) -> bool {
-    let Ok(contents) = std::fs::read_to_string(path) else {
+    let Ok(reader) = open(path).and_then(Log::reader) else {
         return false;
     };
-    let Some(first) = contents.lines().find(|line| !line.trim().is_empty()) else {
+    let mut lines = BufReader::new(reader).lines().map_while(io::Result::ok);
+    let Some(first) = lines.find(|line| !line.trim().is_empty()) else {
         return false;
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(first) else {
+    let Ok(value) = serde_json::from_str::<Value>(&first) else {
         return false;
     };
     let meta = value.get("payload").unwrap_or(&value);
-    meta.get("cwd").and_then(serde_json::Value::as_str) == wanted.to_str()
+    meta.get("cwd").and_then(Value::as_str) == wanted.to_str()
 }
 
 #[cfg(test)]
@@ -534,6 +856,213 @@ mod tests {
         .unwrap();
         assert_eq!(sessions.len(), 2);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// Moving the tested range needs a rollout from the new version. See
+    /// `tests/history/README.md`.
+    #[test]
+    fn types_the_records_of_every_tested_cli_version() {
+        use crate::version::{TESTED_CLI_VERSION_MAX, TESTED_CLI_VERSION_MIN};
+
+        for version in [TESTED_CLI_VERSION_MIN, TESTED_CLI_VERSION_MAX] {
+            let path = format!(
+                "{}/tests/history/{version}.jsonl",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let records: Vec<String> = follow(Path::new(&path), &Position::default())
+                .0
+                .iter()
+                .filter_map(SessionEntry::record)
+                .map(|record| match record {
+                    SessionRecord::Meta(meta) => {
+                        assert_eq!(meta.cwd, Some(PathBuf::from("/fixture/workspace")));
+                        format!("meta {}", meta.cli_version.unwrap())
+                    }
+                    SessionRecord::TurnContext {
+                        turn_id,
+                        cwd,
+                        model,
+                    } => {
+                        assert!(turn_id.is_some());
+                        format!("context {} {}", cwd.unwrap().display(), model.unwrap())
+                    }
+                    SessionRecord::Prompt { text, .. } => format!("prompt {text}"),
+                    SessionRecord::ToolCall {
+                        call_id,
+                        name,
+                        input,
+                        ..
+                    } => {
+                        assert!(input.to_string().contains("fixture"));
+                        format!("call {name} {call_id:?}")
+                    }
+                    SessionRecord::ToolResult { call_id, output } => {
+                        assert!(output.is_string() || output.is_array());
+                        format!("result {}", call_id.unwrap())
+                    }
+                    SessionRecord::TurnComplete {
+                        turn_id,
+                        last_agent_message,
+                        error,
+                    } => {
+                        assert!(turn_id.is_some());
+                        format!("complete {last_agent_message:?} {error:?}")
+                    }
+                    SessionRecord::TurnAborted { turn_id, reason } => {
+                        assert!(turn_id.is_some());
+                        format!("aborted {}", reason.unwrap())
+                    }
+                })
+                .collect();
+            assert_eq!(
+                records,
+                [
+                    format!("meta {version}").as_str(),
+                    "context /fixture/workspace gpt-5.2-codex",
+                    "prompt first prompt",
+                    r#"call exec_command Some("call_1")"#,
+                    "result call_1",
+                    r#"call apply_patch Some("call_2")"#,
+                    "result call_2",
+                    r#"call tool_search Some("call_3")"#,
+                    "result call_3",
+                    "call web_search None",
+                    r#"complete Some("fixture answer") None"#,
+                    "context /fixture/workspace gpt-5.2-codex",
+                    "prompt interrupted prompt",
+                    "aborted interrupted",
+                ],
+                "{version}"
+            );
+        }
+    }
+
+    /// The CLI leaves `action` out when the provider did not send one.
+    #[test]
+    fn a_web_search_without_an_action_is_still_a_call() {
+        let line = br#"{"type":"response_item","payload":{"type":"web_search_call"}}"#;
+        let record = values(line).map(entry).next().unwrap().record();
+        assert!(matches!(
+            record,
+            Some(SessionRecord::ToolCall { name, input: Value::Null, .. }) if name == "web_search"
+        ));
+    }
+
+    #[test]
+    fn a_failed_turn_has_its_error() {
+        let log = include_str!("../tests/history/0.163.0-legacy.jsonl");
+        let failed = values(log.as_bytes()).map(entry).find_map(|entry| {
+            let SessionRecord::TurnComplete { error, .. } = entry.record()? else {
+                return None;
+            };
+            error
+        });
+        assert!(failed.unwrap().contains("intentional offline fixture"));
+    }
+
+    fn follow(path: &Path, position: &Position) -> (Vec<SessionEntry>, Position) {
+        match read_from(path, position).unwrap() {
+            Continuation::Continued { entries, position } => (entries, position),
+            other => panic!("expected the log to continue, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn continues_after_the_last_complete_line() {
+        let home = temp_home("continue");
+        let path = write_session(&home, (2026, 8, 6), "log.jsonl", &MODERN[..2]);
+        let (entries, position) = follow(&path, &Position::default());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            position.offset(),
+            std::fs::metadata(&path).unwrap().len(),
+            "everything was read"
+        );
+
+        // Cut inside a character, as a write in progress can be.
+        let line = r#"{"type":"event_msg","payload":{"type":"user_message","message":"é"}}"#;
+        let cut = line.find('é').unwrap() + 1;
+        let mut contents = std::fs::read(&path).unwrap();
+        contents.extend(&line.as_bytes()[..cut]);
+        std::fs::write(&path, &contents).unwrap();
+        assert_eq!(follow(&path, &position), (vec![], position.clone()));
+
+        contents.extend(&line.as_bytes()[cut..]);
+        contents.push(b'\n');
+        std::fs::write(&path, &contents).unwrap();
+        let saved = serde_json::to_string(&position).unwrap();
+        let (entries, _) = follow(&path, &serde_json::from_str(&saved).unwrap());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].record(),
+            Some(SessionRecord::Prompt {
+                turn_id: None,
+                text: "é".into()
+            })
+        );
+    }
+
+    #[test]
+    fn reports_a_truncated_or_replaced_log() {
+        let home = temp_home("replaced");
+        let path = write_session(&home, (2026, 8, 6), "log.jsonl", MODERN);
+        let (_, position) = follow(&path, &Position::default());
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, contents.replace("019fd80e", "019fd80f")).unwrap();
+        assert_eq!(
+            read_from(&path, &position).unwrap(),
+            Continuation::Replaced,
+            "same length, another session"
+        );
+
+        std::fs::write(&path, MODERN[0]).unwrap();
+        assert_eq!(
+            read_from(&path, &position).unwrap(),
+            Continuation::Truncated
+        );
+    }
+
+    #[test]
+    fn a_compressed_session_is_the_same_session() {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+        let home = temp_home("compressed");
+        let path = write_session(
+            &home,
+            (2026, 8, 6),
+            "rollout-2026-08-06T10-11-24-bbbbbbbb-1111-2222-3333-444444444444.jsonl",
+            MODERN,
+        );
+        let query = SessionQuery::new().cwd("/repo");
+        let log = read(&path).unwrap();
+        let (_, position) = follow(&path, &Position::default());
+
+        let compressed = path.with_extension("jsonl.zst");
+        let contents = std::fs::read(&path).unwrap();
+        std::fs::write(
+            &compressed,
+            compress_to_vec(contents.as_slice(), CompressionLevel::Fastest),
+        )
+        .unwrap();
+        let listed = list_in(&home, &query).unwrap();
+        assert_eq!(listed.len(), 1, "one session while both files exist");
+        assert_eq!(listed[0].path, path);
+
+        std::fs::remove_file(&path).unwrap();
+        let listed = list_in(&home, &query).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, compressed);
+        assert_eq!(listed[0].id, "bbbbbbbb-1111-2222-3333-444444444444");
+        assert_eq!(read(&compressed).unwrap().entries, log.entries);
+        // A caller that still has the old path.
+        assert_eq!(read(&path).unwrap(), log);
+        assert_eq!(follow(&path, &position), (vec![], position.clone()));
+
+        // Restored, for a caller that has the compressed path.
+        std::fs::write(&path, &contents).unwrap();
+        std::fs::remove_file(&compressed).unwrap();
+        assert_eq!(follow(&compressed, &position), (vec![], position));
     }
 
     #[test]
@@ -722,19 +1251,6 @@ mod tests {
                 "{extension}"
             );
         }
-    }
-
-    #[test]
-    fn compressed_sessions_are_not_listed() {
-        let home = temp_home("compressed-unlisted");
-        write_session(
-            &home,
-            (2026, 8, 6),
-            "rollout-2026-08-06T10-11-24-bbbbbbbb-1111-2222-3333-444444444444.jsonl.zst",
-            MODERN,
-        );
-        assert_eq!(list_in(&home, &SessionQuery::new()).unwrap(), vec![]);
-        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
