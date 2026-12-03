@@ -10,6 +10,9 @@
 //! $CODEX_HOME/sessions/<YYYY>/<MM>/<DD>/rollout-<ISO8601>-<uuid>.jsonl
 //! ```
 //!
+//! A reverted thread's file is named `rollout-<ISO8601>-<uuid>_<uuid>.jsonl`:
+//! the thread id, then the id of that rollout.
+//!
 //! The date partitioning is why [`SessionQuery::after`] and
 //! [`SessionQuery::before`] are cheap: they filter directories, without opening
 //! a file.
@@ -250,6 +253,10 @@ pub fn list_in(codex_home: impl AsRef<Path>, query: &SessionQuery) -> Result<Vec
             let Some(id) = session_id_from_path(&path) else {
                 continue;
             };
+            // `read` cannot decompress these.
+            if path.extension().is_some_and(|ext| ext == "zst") {
+                continue;
+            }
             if let Some(wanted) = &query.cwd
                 && !session_ran_in(&path, wanted)
             {
@@ -398,13 +405,16 @@ fn numeric_children(dir: &Path) -> Vec<(u32, PathBuf)> {
         .collect()
 }
 
-/// The uuid tail of `rollout-<ISO8601>-<uuid>.jsonl`.
+/// The thread id in `rollout-<ISO8601>-<thread_id>.jsonl`, compressed or not.
 ///
 /// The timestamp itself contains dashes, so this takes the tail rather than
-/// splitting: a uuid is five dash-separated groups.
+/// splitting: a uuid is five dash-separated groups. A reverted thread's name
+/// has `_<rollout_id>` after the thread id, which a resume does not take.
 fn session_id_from_path(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
+    let name = name.strip_suffix(".zst").unwrap_or(name);
     let stem = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    let stem = stem.split_once('_').map_or(stem, |(thread, _)| thread);
     let parts: Vec<&str> = stem.split('-').collect();
     if parts.len() < 5 {
         return None;
@@ -696,6 +706,35 @@ mod tests {
             Some("019fd80e-eb27-70e3-ad2e-ed939930901a".to_string())
         );
         assert_eq!(session_id_from_path(Path::new("/x/notes.txt")), None);
+    }
+
+    /// Name format from `codex-rs/rollout/src/rollout_file_name.rs` at
+    /// `rust-v0.167.0`.
+    #[test]
+    fn a_reverted_thread_is_identified_by_its_thread_id() {
+        for extension in ["jsonl", "jsonl.zst"] {
+            let name = format!(
+                "/x/rollout-2026-08-06T10-11-24-aaaaaaaa-1111-2222-3333-444444444444_bbbbbbbb-5555-6666-7777-888888888888.{extension}"
+            );
+            assert_eq!(
+                session_id_from_path(Path::new(&name)).as_deref(),
+                Some("aaaaaaaa-1111-2222-3333-444444444444"),
+                "{extension}"
+            );
+        }
+    }
+
+    #[test]
+    fn compressed_sessions_are_not_listed() {
+        let home = temp_home("compressed-unlisted");
+        write_session(
+            &home,
+            (2026, 8, 6),
+            "rollout-2026-08-06T10-11-24-bbbbbbbb-1111-2222-3333-444444444444.jsonl.zst",
+            MODERN,
+        );
+        assert_eq!(list_in(&home, &SessionQuery::new()).unwrap(), vec![]);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
