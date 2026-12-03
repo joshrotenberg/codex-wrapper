@@ -796,7 +796,28 @@ for session in history::list(&SessionQuery::new().after(2026, 8, 1))? {
 
 Read-only; `ArchiveCommand` and `DeleteCommand` cover mutation through the CLI. Date filters are
 cheap because the layout is `sessions/<YYYY>/<MM>/<DD>/`, so they narrow directories without
-opening files. A `cwd` filter has to read each candidate's first line.
+opening files. A `cwd` filter has to read each candidate's first line. Sessions that the CLI has
+compressed to `.jsonl.zst` are included.
+
+To follow a live session, `read_from` continues from a saved position. An incomplete last line is
+left for the next call, and `record()` gives typed access to prompts, tool calls and results, turn
+contexts, and how a turn ended:
+
+```rust
+use codex_wrapper::history::{self, Continuation, Position, SessionRecord};
+
+match history::read_from(&path, &position)? {
+    Continuation::Continued { entries, position: next } => {
+        for entry in &entries {
+            if let Some(SessionRecord::Prompt { text, .. }) = entry.record() {
+                println!("{text}");
+            }
+        }
+        position = next; // serializable, to continue in another process
+    }
+    Continuation::Truncated | Continuation::Replaced => position = Position::default(),
+}
+```
 
 **Two envelope generations.** Modern files wrap every line as
 `{timestamp, type, payload}`. Older ones have no envelope at all: the first line *is* the

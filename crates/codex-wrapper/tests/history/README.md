@@ -1,6 +1,24 @@
 # History fixtures
 
-Captured with `codex-cli 0.163.0` on 2026-10-20 from an isolated app-server
+## Tested CLI versions
+
+`0.145.0.jsonl` and `0.167.0.jsonl` hold one session from each end of the tested
+version range: a turn that calls tools and completes, and a turn that is
+interrupted. A unit test reads them, so moving the range needs a new file:
+
+```bash
+npm install --prefix /tmp/codex @openai/codex@<version>
+python3 capture.py /tmp/codex/node_modules/.bin/codex > <version>.jsonl
+```
+
+`capture.py` runs the CLI in a temporary home against a loopback endpoint with
+fixed responses. It uses no account and reads no personal sessions. It removes
+records and fields the reader does not type, and replaces IDs and the working
+directory. 0.145.0 wrote `legacy` history and 0.167.0 wrote `paginated`.
+
+## History modes
+
+`0.163.0-legacy.jsonl` and `0.163.0-paginated.jsonl` were captured with `codex-cli 0.163.0` on 2026-10-20 from an isolated app-server
 process and a fresh `CODEX_HOME`. No personal sessions were read. A loopback
 Responses endpoint returned an intentional HTTP 400 for every request; no model
 inference or account credentials were used.
