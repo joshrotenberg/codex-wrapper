@@ -122,7 +122,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use ruzstd::decoding::StreamingDecoder;
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -195,6 +196,11 @@ pub struct SessionEntry {
 }
 
 impl SessionEntry {
+    /// Parse one line of a session log. Errors when the line is not JSON.
+    pub fn from_line(line: &str) -> serde_json::Result<Self> {
+        serde_json::from_str(line).map(entry)
+    }
+
     /// The payload's own `type`, which is the useful discriminator.
     ///
     /// For a modern `event_msg` this is `agent_message`, `token_count`, and
@@ -233,6 +239,13 @@ impl SessionEntry {
                 cwd: string("cwd").map(PathBuf::from),
                 model: string("model"),
             }),
+            ("event_msg", Some("task_started")) => Some(SessionRecord::TurnStarted {
+                turn_id: string("turn_id"),
+                trigger: payload
+                    .pointer("/turn_attribution/turn_trigger")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            }),
             // A prompt is also written as a `response_item` message with the
             // user role, but so is the context the CLI adds by itself.
             ("event_msg", Some("user_message")) => Some(SessionRecord::Prompt {
@@ -265,10 +278,30 @@ impl SessionEntry {
                 turn_id: string("turn_id"),
                 reason: string("reason"),
             }),
+            ("response_item", Some("message")) => Some(SessionRecord::Message {
+                role: string("role")?,
+                text: payload
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| part.get("text")?.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                phase: string("phase"),
+            }),
             ("response_item", Some("function_call")) => call(string("name")?, "arguments"),
             ("response_item", Some("custom_tool_call")) => call(string("name")?, "input"),
             ("response_item", Some("tool_search_call")) => call("tool_search".into(), "arguments"),
             ("response_item", Some("web_search_call")) => call("web_search".into(), "action"),
+            // The fields are those in the CLI's source. The id of older calls
+            // is in `id`.
+            ("response_item", Some("local_shell_call")) => Some(SessionRecord::ToolCall {
+                call_id: string("call_id").or_else(|| string("id")),
+                name: "local_shell".into(),
+                namespace: None,
+                input: payload.get("action").cloned().unwrap_or_default(),
+            }),
             ("response_item", Some("function_call_output" | "custom_tool_call_output")) => {
                 result("output")
             }
@@ -296,6 +329,28 @@ pub enum SessionRecord {
         /// Model of the turn.
         model: Option<String>,
     },
+    /// A turn began.
+    #[non_exhaustive]
+    TurnStarted {
+        /// The turn.
+        turn_id: Option<String>,
+        /// What started it, such as `exec`. 0.145.0 does not record it.
+        trigger: Option<String>,
+    },
+    /// A message in the model's context.
+    ///
+    /// This repeats each [`Prompt`](Self::Prompt), and has text that the CLI
+    /// adds by itself, also with the `user` role.
+    #[non_exhaustive]
+    Message {
+        /// Who it is from: `user`, `assistant` or `developer`.
+        role: String,
+        /// The text, with parts joined by newlines.
+        text: String,
+        /// Where an assistant message belongs in its turn, when the model says
+        /// so, such as `final_answer`. There is no captured sample of this.
+        phase: Option<String>,
+    },
     /// A message from the user.
     #[non_exhaustive]
     Prompt {
@@ -306,8 +361,8 @@ pub enum SessionRecord {
     },
     /// A tool call by the model.
     ///
-    /// `local_shell_call` and `image_generation_call` are not typed, because
-    /// there is no captured sample of them.
+    /// There is no captured sample of a `local_shell_call`, named `local_shell`
+    /// here. `image_generation_call` is not typed.
     #[non_exhaustive]
     ToolCall {
         /// Matches the [`ToolResult`](Self::ToolResult). A web search has
@@ -455,6 +510,211 @@ pub struct ChunkEntry {
     pub entry: SessionEntry,
 }
 
+/// One line of a session log and its place in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Line {
+    /// Where the line starts, counted in bytes without compression.
+    pub offset: u64,
+    /// The line as written, with its line end.
+    pub bytes: Vec<u8>,
+}
+
+impl Line {
+    /// Parse the line. A byte that is not valid UTF-8 is replaced instead of
+    /// losing the entry. Errors when the line is not JSON.
+    pub fn entry(&self) -> serde_json::Result<SessionEntry> {
+        SessionEntry::from_line(&String::from_utf8_lossy(&self.bytes))
+    }
+}
+
+/// Reads a session log one line at a time, holding only that line in memory.
+///
+/// Unlike [`read_chunk`] this gives every line as written, also one that is not
+/// JSON, and does not check that the log is the one an offset came from.
+///
+/// An incomplete last line is not returned until its end is written. Reading
+/// can go on after the last line, but to notice that the log was truncated,
+/// replaced or compressed, start again at [`Self::offset`].
+///
+/// A compressed log is decompressed up to the place to start from, and nothing
+/// more is written to it. Its last line is complete without a line end, and
+/// [`is_compressed`] tells when there is no need to read on.
+///
+/// ```no_run
+/// use codex_wrapper::history::Lines;
+///
+/// # fn example(path: &std::path::Path) -> std::io::Result<()> {
+/// let mut lines = Lines::before_end(path, 64 * 1024)?;
+/// for line in &mut lines {
+///     if let Ok(entry) = line?.entry() {
+///         println!("{:?}", entry.record());
+///     }
+/// }
+/// println!("continue at {}", lines.offset());
+/// # Ok(())
+/// # }
+/// ```
+pub struct Lines {
+    log: Box<dyn BufRead + Send>,
+    offset: u64,
+    /// What was read of the line at `offset`.
+    line: Vec<u8>,
+    /// Whether that line started before `offset`.
+    inside_line: bool,
+    max_line: usize,
+    compressed: bool,
+}
+
+impl Lines {
+    /// Start at a byte offset, counted without compression. From a place
+    /// inside a line, reading starts at the next one.
+    ///
+    /// Errors with [`io::ErrorKind::UnexpectedEof`] when the log is shorter.
+    pub fn at_offset(path: impl AsRef<Path>, offset: u64) -> io::Result<Self> {
+        Self::start(open(path.as_ref())?, offset)
+    }
+
+    /// Start `bytes` before the end of the log, counted without compression, or
+    /// at the start of a shorter log. From a place inside a line, reading starts
+    /// at the next one.
+    ///
+    /// That part of a compressed log is held in memory.
+    pub fn before_end(path: impl AsRef<Path>, bytes: u64) -> io::Result<Self> {
+        let log = match open(path.as_ref())? {
+            Log::Plain(file) => {
+                let len = file.metadata()?.len();
+                return Self::start(Log::Plain(file), len.saturating_sub(bytes));
+            }
+            log => log,
+        };
+        // One byte more, as in `start`.
+        let keep = bytes.saturating_add(1);
+        let mut log = log.reader()?;
+        let mut kept = Vec::new();
+        let mut dropped = 0;
+        while log
+            .by_ref()
+            .take(keep.max(64 * 1024))
+            .read_to_end(&mut kept)?
+            > 0
+        {
+            let excess = (kept.len() as u64).saturating_sub(keep);
+            kept.drain(..excess as usize);
+            dropped += excess;
+        }
+        let inside_line = kept.len() as u64 > bytes;
+        Self::new(Box::new(Cursor::new(kept)), dropped, inside_line, true)
+    }
+
+    fn start(log: Log, offset: u64) -> io::Result<Self> {
+        // That byte ends a line, unless the offset is inside one.
+        let start = offset.saturating_sub(1);
+        let compressed = matches!(log, Log::Compressed(_));
+        let log: Box<dyn BufRead + Send> = match log {
+            Log::Plain(mut file) => {
+                file.seek(SeekFrom::Start(start))?;
+                Box::new(BufReader::new(file))
+            }
+            log => {
+                let mut log = BufReader::new(log.reader()?);
+                io::copy(&mut log.by_ref().take(start), &mut io::sink())?;
+                Box::new(log)
+            }
+        };
+        let lines = Self::new(log, start, offset > 0, compressed)?;
+        if lines.offset < offset {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(lines)
+    }
+
+    fn new(
+        log: Box<dyn BufRead + Send>,
+        offset: u64,
+        inside_line: bool,
+        compressed: bool,
+    ) -> io::Result<Self> {
+        let mut lines = Self {
+            log,
+            offset,
+            line: Vec::new(),
+            inside_line,
+            max_line: usize::MAX,
+            compressed,
+        };
+        lines.leave_line()?;
+        Ok(lines)
+    }
+
+    /// Cut lines after this many bytes. The rest of such a line is passed over
+    /// and never held in memory. A cut line has no line end, and is given
+    /// without waiting for one.
+    #[must_use]
+    pub fn max_line_bytes(mut self, bytes: usize) -> Self {
+        self.max_line = bytes.max(1);
+        self
+    }
+
+    /// Where the next line starts, counted in bytes without compression. From
+    /// inside an incomplete or cut line this is the place reached in it, and
+    /// reading from there passes the rest of that line.
+    #[must_use]
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    fn leave_line(&mut self) -> io::Result<()> {
+        let mut rest = Vec::new();
+        while self.inside_line {
+            rest.clear();
+            let size = (&mut self.log).take(8192).read_until(b'\n', &mut rest)?;
+            if size == 0 {
+                break;
+            }
+            self.offset += size as u64;
+            self.inside_line = rest.last() != Some(&b'\n');
+        }
+        Ok(())
+    }
+
+    fn read(&mut self) -> io::Result<Option<Line>> {
+        self.leave_line()?;
+        if self.inside_line {
+            return Ok(None);
+        }
+        let room = self.max_line.saturating_sub(self.line.len());
+        (&mut self.log)
+            .take(room as u64)
+            .read_until(b'\n', &mut self.line)?;
+        let ended = self.line.last() == Some(&b'\n');
+        let cut = !ended && self.line.len() >= self.max_line;
+        let complete = self.compressed && !self.line.is_empty();
+        if !ended && !cut && !complete {
+            return Ok(None);
+        }
+        self.inside_line = cut;
+        let bytes = std::mem::take(&mut self.line);
+        let offset = self.offset;
+        self.offset += bytes.len() as u64;
+        Ok(Some(Line { offset, bytes }))
+    }
+}
+
+impl Iterator for Lines {
+    type Item = io::Result<Line>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.read().transpose()
+    }
+}
+
+/// Whether the CLI has compressed this log. It restores the plain file before it
+/// writes more, so there is nothing new to read until then.
+pub fn is_compressed(path: impl AsRef<Path>) -> io::Result<bool> {
+    Ok(matches!(open(path.as_ref())?, Log::Compressed(_)))
+}
+
 /// A parsed session log.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionLog {
@@ -590,8 +850,9 @@ pub fn read(path: impl AsRef<Path>) -> Result<SessionLog> {
 
 /// Read the entries written to a session log since `position`.
 ///
-/// An incomplete last line is left for the next call. Compressing or restoring
-/// a session does not affect its position. A compressed log is decompressed
+/// An incomplete last line is left for the next call. In a compressed log, the
+/// last entry is complete without a line end. Compressing or restoring a
+/// session does not affect its position. A compressed log is decompressed
 /// from the start on every call.
 ///
 /// A replaced log is found by comparing up to 4 KiB at the start and before the
@@ -624,11 +885,9 @@ pub fn read_chunk(
     let path = path.as_ref();
     open(path)
         .and_then(|log| {
-            let max_bytes = match log {
-                Log::Plain(_) => max_bytes,
-                Log::Compressed(_) => None,
-            };
-            continue_from(log.seekable()?, position, max_bytes.unwrap_or(u64::MAX))
+            let compressed = matches!(log, Log::Compressed(_));
+            let max_bytes = max_bytes.filter(|_| !compressed).unwrap_or(u64::MAX);
+            continue_from(log.seekable()?, position, max_bytes, compressed)
         })
         .map_err(|e| read_error(path, e))
 }
@@ -637,6 +896,7 @@ fn continue_from(
     mut log: impl Read + Seek,
     position: &Position,
     max_bytes: u64,
+    compressed: bool,
 ) -> io::Result<Chunk> {
     if log.seek(SeekFrom::End(0))? < position.offset {
         return Ok(Chunk::Truncated);
@@ -667,10 +927,17 @@ fn continue_from(
         };
         line.clear();
         reader.by_ref().take(left).read_until(b'\n', &mut line)?;
-        if line.last() != Some(&b'\n') {
+        let ended = line.last() == Some(&b'\n');
+        if !ended && !compressed {
             break;
         }
-        if !inside_entry && let Some(value) = values(&line).next() {
+        let value = values(&line).next();
+        // Nothing more is written to a compressed log, so its last entry needs
+        // no line end.
+        if !ended && value.is_none() {
+            break;
+        }
+        if !inside_entry && let Some(value) = value {
             entries.push(ChunkEntry {
                 offset,
                 entry: entry(value),
@@ -714,12 +981,13 @@ trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
 
 impl Log {
-    fn reader(self) -> io::Result<Box<dyn Read>> {
+    fn reader(self) -> io::Result<Box<dyn Read + Send>> {
         Ok(match self {
             Self::Plain(file) => Box::new(file),
-            Self::Compressed(file) => {
-                Box::new(StreamingDecoder::new(BufReader::new(file)).map_err(io::Error::other)?)
-            }
+            Self::Compressed(file) => Box::new(Decompress {
+                source: BufReader::new(file),
+                decoder: FrameDecoder::new(),
+            }),
         })
     }
 
@@ -733,6 +1001,39 @@ impl Log {
                 Box::new(Cursor::new(contents))
             }
         })
+    }
+}
+
+/// Reads all frames of a compressed log. `ruzstd`'s own reader stops after one.
+struct Decompress {
+    source: BufReader<File>,
+    decoder: FrameDecoder,
+}
+
+impl Read for Decompress {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while self.decoder.can_collect() == 0 {
+            if !self.decoder.is_finished() {
+                self.decoder
+                    .decode_blocks(&mut self.source, BlockDecodingStrategy::UptoBlocks(1))
+                    .map_err(io::Error::other)?;
+                continue;
+            }
+            if self.source.fill_buf()?.is_empty() {
+                return Ok(0);
+            }
+            match self.decoder.init(&mut self.source) {
+                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+                    length,
+                    ..
+                })) => {
+                    let mut skipped = self.source.by_ref().take(length.into());
+                    io::copy(&mut skipped, &mut io::sink())?;
+                }
+                started => started.map_err(io::Error::other)?,
+            }
+        }
+        self.decoder.read(buffer)
     }
 }
 
@@ -773,7 +1074,8 @@ fn read_error(path: &Path, source: io::Error) -> Error {
 fn values(contents: &[u8]) -> impl Iterator<Item = Value> {
     contents
         .split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice(line).ok())
+        // Lossy so that an invalid byte in a string does not lose the entry.
+        .filter_map(|line| serde_json::from_str(&String::from_utf8_lossy(line)).ok())
 }
 
 /// The metadata object, if the line holds one.
@@ -787,12 +1089,14 @@ fn metadata(value: &Value) -> Option<&Value> {
     }
 }
 
-fn entry(value: Value) -> SessionEntry {
-    match envelope(&value) {
-        Some((timestamp, entry_type, payload)) => SessionEntry {
-            timestamp: timestamp.map(str::to_string),
-            entry_type: Some(entry_type.to_string()),
-            payload: payload.clone(),
+fn entry(mut value: Value) -> SessionEntry {
+    let found = envelope(&value)
+        .map(|(timestamp, entry_type, _)| (timestamp.map(str::to_string), entry_type.to_string()));
+    match found {
+        Some((timestamp, entry_type)) => SessionEntry {
+            timestamp,
+            entry_type: Some(entry_type),
+            payload: value["payload"].take(),
         },
         None => SessionEntry {
             timestamp: value
@@ -889,11 +1193,13 @@ fn session_ran_in(path: &Path, wanted: &Path) -> bool {
     let Ok(reader) = open(path).and_then(Log::reader) else {
         return false;
     };
-    let mut lines = BufReader::new(reader).lines().map_while(io::Result::ok);
-    let Some(first) = lines.find(|line| !line.trim().is_empty()) else {
+    let mut lines = BufReader::new(reader)
+        .split(b'\n')
+        .map_while(io::Result::ok);
+    let Some(first) = lines.find(|line| !line.trim_ascii().is_empty()) else {
         return false;
     };
-    let Ok(value) = serde_json::from_str::<Value>(&first) else {
+    let Some(value) = values(&first).next() else {
         return false;
     };
     let meta = value.get("payload").unwrap_or(&value);
@@ -1027,6 +1333,14 @@ mod tests {
                         assert!(turn_id.is_some());
                         format!("context {} {}", cwd.unwrap().display(), model.unwrap())
                     }
+                    SessionRecord::TurnStarted { turn_id, trigger } => {
+                        assert!(turn_id.is_some());
+                        format!("started {trigger:?}")
+                    }
+                    SessionRecord::Message { role, text, phase } => {
+                        let first = text.lines().next().unwrap();
+                        format!("message {role} {first} {phase:?}")
+                    }
                     SessionRecord::Prompt { text, .. } => format!("prompt {text}"),
                     SessionRecord::ToolCall {
                         call_id,
@@ -1055,11 +1369,18 @@ mod tests {
                     }
                 })
                 .collect();
+            let started = match version {
+                TESTED_CLI_VERSION_MIN => "started None",
+                _ => r#"started Some("exec")"#,
+            };
             assert_eq!(
                 records,
                 [
                     format!("meta {version}").as_str(),
+                    started,
+                    "message user <environment_context></environment_context> None",
                     "context /fixture/workspace gpt-5.2-codex",
+                    "message user first prompt None",
                     "prompt first prompt",
                     r#"call exec_command Some("call_1")"#,
                     "result call_1",
@@ -1068,9 +1389,13 @@ mod tests {
                     r#"call tool_search Some("call_3")"#,
                     "result call_3",
                     "call web_search None",
+                    "message assistant fixture answer None",
                     r#"complete Some("fixture answer") None"#,
+                    started,
                     "context /fixture/workspace gpt-5.2-codex",
+                    "message user interrupted prompt None",
                     "prompt interrupted prompt",
+                    "message user <turn_aborted> None",
                     "aborted interrupted",
                 ],
                 "{version}"
@@ -1087,6 +1412,40 @@ mod tests {
             record,
             Some(SessionRecord::ToolCall { name, input: Value::Null, .. }) if name == "web_search"
         ));
+    }
+
+    /// No captured log has these. The fields are those in the CLI's source.
+    #[test]
+    fn types_records_without_a_captured_sample() {
+        let record = |fields: String| {
+            let line = format!(r#"{{"type":"response_item","payload":{{{fields}}}}}"#);
+            SessionEntry::from_line(&line).unwrap().record().unwrap()
+        };
+        let call = |id: &str, input| SessionRecord::ToolCall {
+            call_id: Some(id.into()),
+            name: "local_shell".into(),
+            namespace: None,
+            input,
+        };
+        let action = r#""type":"local_shell_call","action":{"command":["ls"]}"#;
+        let command = serde_json::json!({"command": ["ls"]});
+        assert_eq!(
+            record(format!(r#"{action},"id":"a","call_id":"b""#)),
+            call("b", command.clone())
+        );
+        assert_eq!(
+            record(format!(r#"{action},"id":"a","call_id":null"#)),
+            call("a", command)
+        );
+        assert_eq!(
+            record(r#""type":"message","role":"assistant","content":[{"type":"output_text","text":"a"},{"type":"output_text","text":"b"}],"phase":"final_answer""#.into()
+            ),
+            SessionRecord::Message {
+                role: "assistant".into(),
+                text: "a\nb".into(),
+                phase: Some("final_answer".into()),
+            }
+        );
     }
 
     #[test]
@@ -1284,21 +1643,13 @@ mod tests {
 
     #[test]
     fn a_compressed_log_has_the_same_places_and_no_limit() {
-        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
-
         let home = temp_home("compressed-places");
         let path = write_session(&home, (2026, 8, 6), "log.jsonl", MODERN);
         let all = modern_entries();
         let at = Position::at_offset(&path, all[1].0).unwrap();
         let before = Position::before_end(&path, 10).unwrap();
 
-        let contents = std::fs::read(&path).unwrap();
-        std::fs::write(
-            path.with_extension("jsonl.zst"),
-            compress_to_vec(contents.as_slice(), CompressionLevel::Fastest),
-        )
-        .unwrap();
-        std::fs::remove_file(&path).unwrap();
+        compress(&path);
 
         assert_eq!(Position::at_offset(&path, all[1].0).unwrap(), at);
         assert_eq!(Position::before_end(&path, 10).unwrap(), before);
@@ -1345,6 +1696,207 @@ mod tests {
         std::fs::write(&path, &contents).unwrap();
         std::fs::remove_file(&compressed).unwrap();
         assert_eq!(follow(&compressed, &position), (vec![], position));
+    }
+
+    fn compress(path: &Path) {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+        let contents = std::fs::read(path).unwrap();
+        std::fs::write(
+            path.with_extension("jsonl.zst"),
+            compress_to_vec(contents.as_slice(), CompressionLevel::Fastest),
+        )
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_invalid_byte_does_not_lose_the_entry() {
+        let home = temp_home("invalid-utf-8");
+        let path = write_session(&home, (2026, 8, 6), "log.jsonl", &[]);
+        let prompt = r#"{"type":"event_msg","payload":{"type":"user_message","message":"a?b"}}"#;
+        let mut contents = format!("{}\n{prompt}\n{prompt}\n", MODERN[0]).into_bytes();
+        for byte in &mut contents {
+            if *byte == b'?' {
+                *byte = 0xff;
+            }
+        }
+        std::fs::write(&path, &contents).unwrap();
+
+        let texts = |entries: &[SessionEntry]| -> Vec<_> {
+            let text = |entry: &SessionEntry| match entry.record()? {
+                SessionRecord::Prompt { text, .. } => Some(text),
+                _ => None,
+            };
+            entries.iter().filter_map(text).collect()
+        };
+        let expected = ["a\u{fffd}b"; 2];
+        assert_eq!(texts(&read(&path).unwrap().entries), expected);
+        let lines: Vec<_> = Lines::at_offset(&path, 0)
+            .unwrap()
+            .map(|line| line.unwrap())
+            .collect();
+        let entries: Vec<_> = lines.iter().map(|line| line.entry().unwrap()).collect();
+        assert_eq!(texts(&entries), expected);
+
+        // Offsets count the bytes in the file.
+        let (chunk, position) = chunk(&path, &Position::default(), None);
+        let offsets: Vec<_> = chunk.iter().map(|(offset, _)| *offset).collect();
+        assert_eq!(offsets, lines.iter().map(|l| l.offset).collect::<Vec<_>>());
+        assert_eq!(position.offset(), contents.len() as u64);
+
+        // Also in the metadata.
+        let cwd = String::from_utf8(contents[..MODERN[0].len()].to_vec()).unwrap();
+        let mut cwd = cwd.replace("abc123", "abc?").into_bytes();
+        let at = cwd.iter().position(|byte| *byte == b'?').unwrap();
+        cwd[at] = 0xff;
+        std::fs::write(&path, cwd).unwrap();
+        assert!(session_ran_in(&path, Path::new("/repo")));
+    }
+
+    #[test]
+    fn lines_are_given_as_written_from_any_place() {
+        let home = temp_home("lines");
+        let path = write_session(
+            &home,
+            (2026, 8, 6),
+            "log.jsonl",
+            &[MODERN[0], "not json\r", "", MODERN[1]],
+        );
+        let contents = std::fs::read(&path).unwrap();
+        let end = contents.len() as u64;
+        let mut all = Vec::new();
+        let mut offset = 0;
+        for bytes in contents.split_inclusive(|byte| *byte == b'\n') {
+            all.push(Line {
+                offset,
+                bytes: bytes.to_vec(),
+            });
+            offset += bytes.len() as u64;
+        }
+        assert_eq!(all.len(), 4);
+
+        let check = || {
+            for offset in 0..=end {
+                let expected: Vec<_> = all.iter().filter(|l| l.offset >= offset).cloned().collect();
+                for mut lines in [
+                    Lines::at_offset(&path, offset).unwrap(),
+                    Lines::before_end(&path, end - offset).unwrap(),
+                ] {
+                    assert_eq!(lines.offset(), expected.first().map_or(end, |l| l.offset));
+                    let read: Vec<_> = lines.by_ref().map(|line| line.unwrap()).collect();
+                    assert_eq!(read, expected, "from {offset}");
+                    assert_eq!(lines.offset(), end);
+                }
+            }
+            assert_eq!(Lines::before_end(&path, end + 1).unwrap().offset(), 0);
+            let past = Lines::at_offset(&path, end + 1).err().unwrap();
+            assert_eq!(past.kind(), io::ErrorKind::UnexpectedEof);
+        };
+        assert!(!is_compressed(&path).unwrap());
+        check();
+        compress(&path);
+        assert!(is_compressed(&path).unwrap());
+        check();
+    }
+
+    #[test]
+    fn an_incomplete_line_is_given_when_its_end_is_written() {
+        use std::io::Write;
+
+        let home = temp_home("lines-incomplete");
+        let path = write_session(&home, (2026, 8, 6), "log.jsonl", &MODERN[..1]);
+        let start = std::fs::metadata(&path).unwrap().len();
+        let mut file = File::options().append(true).open(&path).unwrap();
+        let (first, rest) = MODERN[1].split_at(20);
+        file.write_all(first.as_bytes()).unwrap();
+
+        let mut lines = Lines::at_offset(&path, start).unwrap();
+        let mut inside = Lines::before_end(&path, 5).unwrap();
+        assert!(lines.next().is_none() && inside.next().is_none());
+        assert_eq!(lines.offset(), start);
+        assert_eq!(inside.offset(), start + 20);
+
+        file.write_all(format!("{rest}\n{}\n", MODERN[2]).as_bytes())
+            .unwrap();
+        let read: Vec<_> = lines.map(|line| line.unwrap()).collect();
+        assert_eq!(read[0].bytes, format!("{}\n", MODERN[1]).into_bytes());
+        assert_eq!(read[0].offset, start);
+        assert_eq!(inside.next().unwrap().unwrap(), read[1]);
+    }
+
+    #[test]
+    fn a_compressed_log_can_have_several_frames() {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+        let home = temp_home("frames");
+        let path = write_session(&home, (2026, 8, 6), "log.jsonl", MODERN);
+        let log = read(&path).unwrap();
+        let contents = std::fs::read(&path).unwrap();
+        let (first, second) = contents.split_at(contents.len() / 2);
+        let frame = |bytes: &[u8]| compress_to_vec(bytes, CompressionLevel::Fastest);
+        // The third frame holds data for other programs, with its size first.
+        let skipped = b"\x50\x2a\x4d\x18\x03\x00\x00\x00abc";
+        let frames = [&frame(first)[..], &frame(b""), skipped, &frame(second)].concat();
+        std::fs::write(path.with_extension("jsonl.zst"), frames).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(read(&path).unwrap(), log);
+        assert_eq!(chunk(&path, &Position::default(), None).0, modern_entries());
+        assert_eq!(Lines::at_offset(&path, 0).unwrap().count(), MODERN.len());
+        let mut end = Lines::before_end(&path, 10).unwrap();
+        assert!(end.next().is_none());
+        assert_eq!(end.offset(), contents.len() as u64);
+    }
+
+    #[test]
+    fn a_long_line_is_cut_and_passed_over() {
+        let home = temp_home("lines-cut");
+        let long = "x".repeat(100_000);
+        let path = write_session(&home, (2026, 8, 6), "log.jsonl", &["ab", &long, "cdefg"]);
+        let end = std::fs::metadata(&path).unwrap().len();
+        let check = || {
+            let read: Vec<_> = Lines::at_offset(&path, 0)
+                .unwrap()
+                .max_line_bytes(5)
+                .map(|line| line.unwrap())
+                .map(|line| (line.offset, String::from_utf8(line.bytes).unwrap()))
+                .collect();
+            let expected = [(0, "ab\n"), (3, "xxxxx"), (end - 6, "cdefg")];
+            assert_eq!(read, expected.map(|(offset, line)| (offset, line.into())));
+
+            // From inside the long line, the next one is found.
+            let mut lines = Lines::at_offset(&path, 0).unwrap().max_line_bytes(5);
+            lines.nth(1);
+            assert_eq!(lines.offset(), 8);
+            assert_eq!(Lines::at_offset(&path, 8).unwrap().offset(), end - 6);
+        };
+        check();
+        compress(&path);
+        check();
+    }
+
+    #[test]
+    fn lines_can_move_to_another_thread() {
+        fn send<T: Send>() {}
+        send::<Lines>();
+    }
+
+    #[test]
+    fn the_last_line_of_a_compressed_log_needs_no_end() {
+        let home = temp_home("compressed-last");
+        let path = write_session(&home, (2026, 8, 6), "log.jsonl", MODERN);
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, contents.trim_end()).unwrap();
+        let plain = chunk(&path, &Position::default(), None);
+        assert_eq!(plain.0, modern_entries()[..3]);
+
+        compress(&path);
+        let (entries, position) = chunk(&path, &plain.1, None);
+        assert_eq!(entries, modern_entries()[3..]);
+        assert_eq!(chunk(&path, &position, None), (vec![], position));
+        let last = Lines::at_offset(&path, 0).unwrap().last().unwrap().unwrap();
+        assert_eq!(last.bytes, MODERN[3].as_bytes());
     }
 
     #[test]

@@ -824,6 +824,10 @@ is `read_from` with an optional limit on the bytes one call reads, and the byte 
 `Position::at_offset` reads from such an offset again. The limit does not apply to compressed
 sessions.
 
+`Lines` reads a log one line at a time, so it holds little in memory. It gives the bytes of each line
+as written, and `Line::entry` parses them. It does not check that the log is the one an offset came
+from. `is_compressed` tells when the CLI has compressed a log, which then has nothing new to read.
+
 **Two envelope generations.** Modern files wrap every line as
 `{timestamp, type, payload}`. Older ones have no envelope at all: the first line *is* the
 metadata and later lines are bare records. Both were present on the machine this was written on,
