@@ -122,7 +122,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use ruzstd::decoding::StreamingDecoder;
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -555,12 +556,13 @@ impl Line {
 /// # }
 /// ```
 pub struct Lines {
-    log: Box<dyn BufRead>,
+    log: Box<dyn BufRead + Send>,
     offset: u64,
     /// What was read of the line at `offset`.
     line: Vec<u8>,
     /// Whether that line started before `offset`.
     inside_line: bool,
+    max_line: usize,
     compressed: bool,
 }
 
@@ -570,61 +572,107 @@ impl Lines {
     ///
     /// Errors with [`io::ErrorKind::UnexpectedEof`] when the log is shorter.
     pub fn at_offset(path: impl AsRef<Path>, offset: u64) -> io::Result<Self> {
-        // That byte ends a line, unless the offset is inside one.
-        let start = offset.saturating_sub(1);
-        let mut compressed = false;
-        let log: Box<dyn BufRead> = match open(path.as_ref())? {
-            Log::Plain(mut file) => {
-                file.seek(SeekFrom::Start(start))?;
-                Box::new(BufReader::new(file))
-            }
-            log => {
-                compressed = true;
-                let mut log = BufReader::new(log.reader()?);
-                io::copy(&mut log.by_ref().take(start), &mut io::sink())?;
-                Box::new(log)
-            }
-        };
-        let mut lines = Self {
-            log,
-            offset: start,
-            line: Vec::new(),
-            inside_line: offset > 0,
-            compressed,
-        };
-        lines.leave_line()?;
-        if lines.offset < offset {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        Ok(lines)
+        Self::start(open(path.as_ref())?, offset)
     }
 
     /// Start `bytes` before the end of the log, counted without compression, or
     /// at the start of a shorter log. From a place inside a line, reading starts
     /// at the next one.
     ///
-    /// A compressed log is decompressed twice, first to find its end.
+    /// That part of a compressed log is held in memory.
     pub fn before_end(path: impl AsRef<Path>, bytes: u64) -> io::Result<Self> {
-        let path = path.as_ref();
-        let end = match open(path)? {
-            Log::Plain(file) => file.metadata()?.len(),
-            log => io::copy(&mut log.reader()?, &mut io::sink())?,
+        let log = match open(path.as_ref())? {
+            Log::Plain(file) => {
+                let len = file.metadata()?.len();
+                return Self::start(Log::Plain(file), len.saturating_sub(bytes));
+            }
+            log => log,
         };
-        Self::at_offset(path, end.saturating_sub(bytes))
+        // One byte more, as in `start`.
+        let keep = bytes.saturating_add(1);
+        let mut log = log.reader()?;
+        let mut kept = Vec::new();
+        let mut dropped = 0;
+        while log
+            .by_ref()
+            .take(keep.max(64 * 1024))
+            .read_to_end(&mut kept)?
+            > 0
+        {
+            let excess = (kept.len() as u64).saturating_sub(keep);
+            kept.drain(..excess as usize);
+            dropped += excess;
+        }
+        let inside_line = kept.len() as u64 > bytes;
+        Self::new(Box::new(Cursor::new(kept)), dropped, inside_line, true)
+    }
+
+    fn start(log: Log, offset: u64) -> io::Result<Self> {
+        // That byte ends a line, unless the offset is inside one.
+        let start = offset.saturating_sub(1);
+        let compressed = matches!(log, Log::Compressed(_));
+        let log: Box<dyn BufRead + Send> = match log {
+            Log::Plain(mut file) => {
+                file.seek(SeekFrom::Start(start))?;
+                Box::new(BufReader::new(file))
+            }
+            log => {
+                let mut log = BufReader::new(log.reader()?);
+                io::copy(&mut log.by_ref().take(start), &mut io::sink())?;
+                Box::new(log)
+            }
+        };
+        let lines = Self::new(log, start, offset > 0, compressed)?;
+        if lines.offset < offset {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(lines)
+    }
+
+    fn new(
+        log: Box<dyn BufRead + Send>,
+        offset: u64,
+        inside_line: bool,
+        compressed: bool,
+    ) -> io::Result<Self> {
+        let mut lines = Self {
+            log,
+            offset,
+            line: Vec::new(),
+            inside_line,
+            max_line: usize::MAX,
+            compressed,
+        };
+        lines.leave_line()?;
+        Ok(lines)
+    }
+
+    /// Cut lines after this many bytes. The rest of such a line is passed over
+    /// and never held in memory. A cut line has no line end, and is given
+    /// without waiting for one.
+    #[must_use]
+    pub fn max_line_bytes(mut self, bytes: usize) -> Self {
+        self.max_line = bytes.max(1);
+        self
     }
 
     /// Where the next line starts, counted in bytes without compression. From
-    /// inside an incomplete line this is the end of the log, and reading from
-    /// there passes the rest of that line.
+    /// inside an incomplete or cut line this is the place reached in it, and
+    /// reading from there passes the rest of that line.
     #[must_use]
     pub fn offset(&self) -> u64 {
         self.offset
     }
 
     fn leave_line(&mut self) -> io::Result<()> {
-        if self.inside_line {
-            let mut rest = Vec::new();
-            self.offset += self.log.read_until(b'\n', &mut rest)? as u64;
+        let mut rest = Vec::new();
+        while self.inside_line {
+            rest.clear();
+            let size = (&mut self.log).take(8192).read_until(b'\n', &mut rest)?;
+            if size == 0 {
+                break;
+            }
+            self.offset += size as u64;
             self.inside_line = rest.last() != Some(&b'\n');
         }
         Ok(())
@@ -635,11 +683,17 @@ impl Lines {
         if self.inside_line {
             return Ok(None);
         }
-        self.log.read_until(b'\n', &mut self.line)?;
+        let room = self.max_line.saturating_sub(self.line.len());
+        (&mut self.log)
+            .take(room as u64)
+            .read_until(b'\n', &mut self.line)?;
+        let ended = self.line.last() == Some(&b'\n');
+        let cut = !ended && self.line.len() >= self.max_line;
         let complete = self.compressed && !self.line.is_empty();
-        if self.line.last() != Some(&b'\n') && !complete {
+        if !ended && !cut && !complete {
             return Ok(None);
         }
+        self.inside_line = cut;
         let bytes = std::mem::take(&mut self.line);
         let offset = self.offset;
         self.offset += bytes.len() as u64;
@@ -927,12 +981,13 @@ trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
 
 impl Log {
-    fn reader(self) -> io::Result<Box<dyn Read>> {
+    fn reader(self) -> io::Result<Box<dyn Read + Send>> {
         Ok(match self {
             Self::Plain(file) => Box::new(file),
-            Self::Compressed(file) => {
-                Box::new(StreamingDecoder::new(BufReader::new(file)).map_err(io::Error::other)?)
-            }
+            Self::Compressed(file) => Box::new(Decompress {
+                source: BufReader::new(file),
+                decoder: FrameDecoder::new(),
+            }),
         })
     }
 
@@ -946,6 +1001,39 @@ impl Log {
                 Box::new(Cursor::new(contents))
             }
         })
+    }
+}
+
+/// Reads all frames of a compressed log. `ruzstd`'s own reader stops after one.
+struct Decompress {
+    source: BufReader<File>,
+    decoder: FrameDecoder,
+}
+
+impl Read for Decompress {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while self.decoder.can_collect() == 0 {
+            if !self.decoder.is_finished() {
+                self.decoder
+                    .decode_blocks(&mut self.source, BlockDecodingStrategy::UptoBlocks(1))
+                    .map_err(io::Error::other)?;
+                continue;
+            }
+            if self.source.fill_buf()?.is_empty() {
+                return Ok(0);
+            }
+            match self.decoder.init(&mut self.source) {
+                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+                    length,
+                    ..
+                })) => {
+                    let mut skipped = self.source.by_ref().take(length.into());
+                    io::copy(&mut skipped, &mut io::sink())?;
+                }
+                started => started.map_err(io::Error::other)?,
+            }
+        }
+        self.decoder.read(buffer)
     }
 }
 
@@ -1735,6 +1823,63 @@ mod tests {
         assert_eq!(read[0].bytes, format!("{}\n", MODERN[1]).into_bytes());
         assert_eq!(read[0].offset, start);
         assert_eq!(inside.next().unwrap().unwrap(), read[1]);
+    }
+
+    #[test]
+    fn a_compressed_log_can_have_several_frames() {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+        let home = temp_home("frames");
+        let path = write_session(&home, (2026, 8, 6), "log.jsonl", MODERN);
+        let log = read(&path).unwrap();
+        let contents = std::fs::read(&path).unwrap();
+        let (first, second) = contents.split_at(contents.len() / 2);
+        let frame = |bytes: &[u8]| compress_to_vec(bytes, CompressionLevel::Fastest);
+        // The third frame holds data for other programs, with its size first.
+        let skipped = b"\x50\x2a\x4d\x18\x03\x00\x00\x00abc";
+        let frames = [&frame(first)[..], &frame(b""), skipped, &frame(second)].concat();
+        std::fs::write(path.with_extension("jsonl.zst"), frames).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(read(&path).unwrap(), log);
+        assert_eq!(chunk(&path, &Position::default(), None).0, modern_entries());
+        assert_eq!(Lines::at_offset(&path, 0).unwrap().count(), MODERN.len());
+        let mut end = Lines::before_end(&path, 10).unwrap();
+        assert!(end.next().is_none());
+        assert_eq!(end.offset(), contents.len() as u64);
+    }
+
+    #[test]
+    fn a_long_line_is_cut_and_passed_over() {
+        let home = temp_home("lines-cut");
+        let long = "x".repeat(100_000);
+        let path = write_session(&home, (2026, 8, 6), "log.jsonl", &["ab", &long, "cdefg"]);
+        let end = std::fs::metadata(&path).unwrap().len();
+        let check = || {
+            let read: Vec<_> = Lines::at_offset(&path, 0)
+                .unwrap()
+                .max_line_bytes(5)
+                .map(|line| line.unwrap())
+                .map(|line| (line.offset, String::from_utf8(line.bytes).unwrap()))
+                .collect();
+            let expected = [(0, "ab\n"), (3, "xxxxx"), (end - 6, "cdefg")];
+            assert_eq!(read, expected.map(|(offset, line)| (offset, line.into())));
+
+            // From inside the long line, the next one is found.
+            let mut lines = Lines::at_offset(&path, 0).unwrap().max_line_bytes(5);
+            lines.nth(1);
+            assert_eq!(lines.offset(), 8);
+            assert_eq!(Lines::at_offset(&path, 8).unwrap().offset(), end - 6);
+        };
+        check();
+        compress(&path);
+        check();
+    }
+
+    #[test]
+    fn lines_can_move_to_another_thread() {
+        fn send<T: Send>() {}
+        send::<Lines>();
     }
 
     #[test]
