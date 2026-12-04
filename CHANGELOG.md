@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.3] - 2026-12-04
+
+### Features
+
+- *(history)* Start near the end of a session, limit a read and give record offsets 
+
+
+
 ## [0.5.2] - 2026-12-03
 
 ### Features
