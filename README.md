@@ -819,6 +819,11 @@ match history::read_from(&path, &position)? {
 }
 ```
 
+To attach to a long session without reading all of it, start at `Position::before_end`. `read_chunk`
+is `read_from` with an optional limit on the bytes one call reads, and the byte offset of each entry.
+`Position::at_offset` reads from such an offset again. The limit does not apply to compressed
+sessions.
+
 **Two envelope generations.** Modern files wrap every line as
 `{timestamp, type, payload}`. Older ones have no envelope at all: the first line *is* the
 metadata and later lines are bare records. Both were present on the machine this was written on,

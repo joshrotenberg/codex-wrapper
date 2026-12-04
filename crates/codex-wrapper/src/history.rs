@@ -101,6 +101,9 @@
 //! # }
 //! ```
 //!
+//! To attach to a long session, start at [`Position::before_end`] and use
+//! [`read_chunk`], which can limit a read and gives the offset of each entry.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -356,7 +359,50 @@ pub struct Position {
 }
 
 impl Position {
-    /// Bytes read so far, counted without compression.
+    /// The position at a byte offset, counted without compression, such as
+    /// [`ChunkEntry::offset`].
+    ///
+    /// From a place inside an entry, reading starts at the next one. Reading
+    /// from an offset past the end gives `Truncated`, or `Replaced` if the log
+    /// has grown past it since.
+    ///
+    /// This does not check that the log is the one the offset came from. Save
+    /// the position instead of the offset to have later reads check that.
+    ///
+    /// A compressed log is decompressed to find the position.
+    pub fn at_offset(path: impl AsRef<Path>, offset: u64) -> Result<Self> {
+        Self::locate(path.as_ref(), |_| offset)
+    }
+
+    /// The position `bytes` before the end of a log, counted without
+    /// compression, or the start of a shorter log.
+    ///
+    /// From a place inside an entry, reading starts at the next one, so there
+    /// may be nothing to read if the last entry is longer than `bytes`.
+    ///
+    /// A compressed log is decompressed to find the position.
+    pub fn before_end(path: impl AsRef<Path>, bytes: u64) -> Result<Self> {
+        Self::locate(path.as_ref(), |end| end.saturating_sub(bytes))
+    }
+
+    fn locate(path: &Path, offset: impl FnOnce(u64) -> u64) -> Result<Self> {
+        open(path)
+            .and_then(|log| {
+                let mut log = log.seekable()?;
+                let offset = offset(log.seek(SeekFrom::End(0))?);
+                Self::new(&mut log, offset)
+            })
+            .map_err(|e| read_error(path, e))
+    }
+
+    fn new(log: &mut (impl Read + Seek), offset: u64) -> io::Result<Self> {
+        Ok(Self {
+            offset,
+            fingerprint: fingerprint(log, offset)?,
+        })
+    }
+
+    /// Where reading continues, counted in bytes without compression.
     #[must_use]
     pub fn offset(&self) -> u64 {
         self.offset
@@ -378,6 +424,35 @@ pub enum Continuation {
     Truncated,
     /// The log no longer has the content that was read before.
     Replaced,
+}
+
+/// What [`read_chunk`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Chunk {
+    /// The log continues from the given position.
+    Continued {
+        /// New entries, including the metadata line. There are none only when
+        /// the end of the log was reached.
+        entries: Vec<ChunkEntry>,
+        /// Where to continue.
+        position: Position,
+    },
+    /// The log is now shorter than the given position.
+    Truncated,
+    /// The log no longer has the content that was read before.
+    Replaced,
+}
+
+/// An entry and its place in the log.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ChunkEntry {
+    /// Where the entry starts, counted in bytes without compression.
+    ///
+    /// [`Position::at_offset`] reads from here again.
+    pub offset: u64,
+    /// The entry.
+    pub entry: SessionEntry,
 }
 
 /// A parsed session log.
@@ -522,44 +597,91 @@ pub fn read(path: impl AsRef<Path>) -> Result<SessionLog> {
 /// A replaced log is found by comparing up to 4 KiB at the start and before the
 /// position, so a change between those is not reported.
 pub fn read_from(path: impl AsRef<Path>, position: &Position) -> Result<Continuation> {
+    Ok(match read_chunk(path, position, None)? {
+        Chunk::Continued { entries, position } => Continuation::Continued {
+            entries: entries.into_iter().map(|found| found.entry).collect(),
+            position,
+        },
+        Chunk::Truncated => Continuation::Truncated,
+        Chunk::Replaced => Continuation::Replaced,
+    })
+}
+
+/// [`read_from`], with the offset of each entry and an optional limit.
+///
+/// With `max_bytes`, a read stops before the entry that would exceed it. The
+/// first entry is returned whatever its size, so repeated calls always reach
+/// the end of the log.
+///
+/// The limit does not apply to a compressed log, where one call returns
+/// everything up to the end. Each call has to decompress the log from the
+/// start, so reading it in parts would repeat that for every part.
+pub fn read_chunk(
+    path: impl AsRef<Path>,
+    position: &Position,
+    max_bytes: Option<u64>,
+) -> Result<Chunk> {
     let path = path.as_ref();
     open(path)
-        .and_then(|log| match log {
-            Log::Plain(file) => continue_from(file, position),
-            Log::Compressed(_) => {
-                let mut contents = Vec::new();
-                log.reader()?.read_to_end(&mut contents)?;
-                continue_from(Cursor::new(contents), position)
-            }
+        .and_then(|log| {
+            let max_bytes = match log {
+                Log::Plain(_) => max_bytes,
+                Log::Compressed(_) => None,
+            };
+            continue_from(log.seekable()?, position, max_bytes.unwrap_or(u64::MAX))
         })
         .map_err(|e| read_error(path, e))
 }
 
-fn continue_from(mut log: impl Read + Seek, position: &Position) -> io::Result<Continuation> {
+fn continue_from(
+    mut log: impl Read + Seek,
+    position: &Position,
+    max_bytes: u64,
+) -> io::Result<Chunk> {
     if log.seek(SeekFrom::End(0))? < position.offset {
-        return Ok(Continuation::Truncated);
+        return Ok(Chunk::Truncated);
     }
-    if position.offset > 0 && fingerprint(&mut log, position.offset)? != position.fingerprint {
-        return Ok(Continuation::Replaced);
+    if fingerprint(&mut log, position.offset)? != position.fingerprint {
+        return Ok(Chunk::Replaced);
     }
 
-    let mut contents = Vec::new();
-    log.seek(SeekFrom::Start(position.offset))?;
-    log.read_to_end(&mut contents)?;
-    let Some(end) = contents.iter().rposition(|byte| *byte == b'\n') else {
-        return Ok(Continuation::Continued {
-            entries: Vec::new(),
-            position: position.clone(),
-        });
-    };
-    let complete = &contents[..=end];
-    let offset = position.offset + complete.len() as u64;
-    Ok(Continuation::Continued {
-        entries: values(complete).map(entry).collect(),
-        position: Position {
-            offset,
-            fingerprint: fingerprint(&mut log, offset)?,
-        },
+    let mut inside_entry = false;
+    if let Some(before) = position.offset.checked_sub(1) {
+        let mut byte = [0];
+        log.seek(SeekFrom::Start(before))?;
+        log.read_exact(&mut byte)?;
+        inside_entry = byte != *b"\n";
+    } else {
+        log.seek(SeekFrom::Start(0))?;
+    }
+
+    let mut reader = BufReader::new(&mut log);
+    let mut offset = position.offset;
+    let mut entries = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        let left = if entries.is_empty() {
+            u64::MAX
+        } else {
+            max_bytes.saturating_sub(offset - position.offset)
+        };
+        line.clear();
+        reader.by_ref().take(left).read_until(b'\n', &mut line)?;
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        if !inside_entry && let Some(value) = values(&line).next() {
+            entries.push(ChunkEntry {
+                offset,
+                entry: entry(value),
+            });
+        }
+        inside_entry = false;
+        offset += line.len() as u64;
+    }
+    Ok(Chunk::Continued {
+        entries,
+        position: Position::new(&mut log, offset)?,
     })
 }
 
@@ -568,6 +690,9 @@ fn continue_from(mut log: impl Read + Seek, position: &Position) -> io::Result<C
 /// Positions are saved, so this has to give the same value in every release.
 /// `DefaultHasher` does not promise that.
 fn fingerprint(log: &mut (impl Read + Seek), offset: u64) -> io::Result<u64> {
+    if offset == 0 {
+        return Ok(Position::default().fingerprint);
+    }
     let window = offset.min(4096);
     let mut bytes = Vec::new();
     for start in [0, offset - window] {
@@ -584,12 +709,28 @@ enum Log {
     Compressed(File),
 }
 
+trait ReadSeek: Read + Seek {}
+
+impl<T: Read + Seek> ReadSeek for T {}
+
 impl Log {
     fn reader(self) -> io::Result<Box<dyn Read>> {
         Ok(match self {
             Self::Plain(file) => Box::new(file),
             Self::Compressed(file) => {
                 Box::new(StreamingDecoder::new(BufReader::new(file)).map_err(io::Error::other)?)
+            }
+        })
+    }
+
+    /// The log without compression. A compressed one is held in memory.
+    fn seekable(self) -> io::Result<Box<dyn ReadSeek>> {
+        Ok(match self {
+            Self::Plain(file) => Box::new(file),
+            Self::Compressed(_) => {
+                let mut contents = Vec::new();
+                self.reader()?.read_to_end(&mut contents)?;
+                Box::new(Cursor::new(contents))
             }
         })
     }
@@ -1021,6 +1162,147 @@ mod tests {
             read_from(&path, &position).unwrap(),
             Continuation::Truncated
         );
+    }
+
+    fn chunk(
+        path: &Path,
+        position: &Position,
+        max_bytes: Option<u64>,
+    ) -> (Vec<(u64, SessionEntry)>, Position) {
+        match read_chunk(path, position, max_bytes).unwrap() {
+            Chunk::Continued { entries, position } => (
+                entries.into_iter().map(|e| (e.offset, e.entry)).collect(),
+                position,
+            ),
+            other => panic!("expected the log to continue, got {other:?}"),
+        }
+    }
+
+    /// Every entry of `MODERN` with the offset of its line.
+    fn modern_entries() -> Vec<(u64, SessionEntry)> {
+        let mut offset = 0;
+        MODERN
+            .iter()
+            .map(|line| {
+                let start = offset;
+                offset += line.len() as u64 + 1;
+                (start, entry(serde_json::from_str(line).unwrap()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn starts_at_the_first_entry_after_a_place() {
+        let home = temp_home("place");
+        let path = write_session(&home, (2026, 8, 6), "log.jsonl", MODERN);
+        let end = std::fs::metadata(&path).unwrap().len();
+        let all = modern_entries();
+
+        for offset in 0..=end {
+            let expected: Vec<_> = all.iter().filter(|e| e.0 >= offset).cloned().collect();
+            let position = Position::at_offset(&path, offset).unwrap();
+            assert_eq!(position.offset(), offset);
+            assert_eq!(Position::before_end(&path, end - offset).unwrap(), position);
+            let (entries, next) = chunk(&path, &position, None);
+            assert_eq!(entries, expected, "from {offset}");
+            assert_eq!(next.offset(), end);
+            assert_eq!(follow(&path, &position).0.len(), expected.len());
+        }
+        assert_eq!(
+            Position::before_end(&path, end + 1).unwrap(),
+            Position::default()
+        );
+    }
+
+    #[test]
+    fn an_incomplete_entry_is_skipped_from_a_place_inside_it() {
+        let home = temp_home("place-incomplete");
+        let path = write_session(&home, (2026, 8, 6), "log.jsonl", &MODERN[..1]);
+        let complete = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{complete}{}", &MODERN[1][..20])).unwrap();
+
+        let position = Position::before_end(&path, 5).unwrap();
+        assert_eq!(chunk(&path, &position, None), (vec![], position.clone()));
+
+        std::fs::write(&path, format!("{}\n", MODERN.join("\n"))).unwrap();
+        assert_eq!(chunk(&path, &position, None).0, modern_entries()[2..]);
+    }
+
+    #[test]
+    fn a_place_past_the_end_is_not_in_the_log() {
+        let home = temp_home("place-past-end");
+        let path = write_session(&home, (2026, 8, 6), "log.jsonl", &MODERN[..1]);
+        let end = std::fs::metadata(&path).unwrap().len();
+        let position = Position::at_offset(&path, end + 1).unwrap();
+        assert_eq!(
+            read_chunk(&path, &position, None).unwrap(),
+            Chunk::Truncated
+        );
+        std::fs::write(&path, format!("{}\n", MODERN.join("\n"))).unwrap();
+        assert_eq!(read_chunk(&path, &position, None).unwrap(), Chunk::Replaced);
+    }
+
+    #[test]
+    fn a_limited_read_returns_at_least_one_entry() {
+        let home = temp_home("limit");
+        // A line that will not parse is not an entry.
+        let mut lines = vec!["not json"];
+        lines.extend(MODERN);
+        let path = write_session(&home, (2026, 8, 6), "log.jsonl", &lines);
+        let end = std::fs::metadata(&path).unwrap().len();
+        let all = chunk(&path, &Position::default(), None).0;
+        assert_eq!(all.len(), MODERN.len());
+
+        for max_bytes in 0..=end {
+            let mut position = Position::default();
+            let mut read = Vec::new();
+            loop {
+                let (entries, next) = chunk(&path, &position, Some(max_bytes));
+                if entries.is_empty() {
+                    break;
+                }
+                assert!(
+                    entries.len() == 1 || next.offset() - position.offset() <= max_bytes,
+                    "{} entries with a limit of {max_bytes}",
+                    entries.len()
+                );
+                read.extend(entries);
+                position = next;
+            }
+            assert_eq!(read, all, "limit {max_bytes}");
+            assert_eq!(position.offset(), end);
+        }
+
+        // Exactly two entries fit, and one byte less leaves the second.
+        let two = all[2].0;
+        assert_eq!(chunk(&path, &Position::default(), Some(two)).0, all[..2]);
+        assert_eq!(
+            chunk(&path, &Position::default(), Some(two - 1)).0,
+            all[..1]
+        );
+    }
+
+    #[test]
+    fn a_compressed_log_has_the_same_places_and_no_limit() {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+        let home = temp_home("compressed-places");
+        let path = write_session(&home, (2026, 8, 6), "log.jsonl", MODERN);
+        let all = modern_entries();
+        let at = Position::at_offset(&path, all[1].0).unwrap();
+        let before = Position::before_end(&path, 10).unwrap();
+
+        let contents = std::fs::read(&path).unwrap();
+        std::fs::write(
+            path.with_extension("jsonl.zst"),
+            compress_to_vec(contents.as_slice(), CompressionLevel::Fastest),
+        )
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(Position::at_offset(&path, all[1].0).unwrap(), at);
+        assert_eq!(Position::before_end(&path, 10).unwrap(), before);
+        assert_eq!(chunk(&path, &at, Some(1)).0, all[1..]);
     }
 
     #[test]
