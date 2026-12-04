@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.2] - 2026-12-04
+
+### Bug Fixes
+
+- *(history)* Take the thread id from reverted rollout names 
+
+### Features
+
+- *(history)* Follow a live session and type its records 
+
+
+
 ## [0.5.1] - 2026-11-30
 
 ### Features
