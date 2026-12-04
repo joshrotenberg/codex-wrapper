@@ -10,6 +10,9 @@
 //! $CODEX_HOME/sessions/<YYYY>/<MM>/<DD>/rollout-<ISO8601>-<uuid>.jsonl
 //! ```
 //!
+//! A reverted thread's file is named `rollout-<ISO8601>-<uuid>_<uuid>.jsonl`:
+//! the thread id, then the id of that rollout.
+//!
 //! The CLI compresses older sessions to `.jsonl.zst`, and restores the plain
 //! file when one is resumed. Either path reads whichever of the two exists.
 //!
@@ -723,14 +726,16 @@ fn numeric_children(dir: &Path) -> Vec<(u32, PathBuf)> {
         .collect()
 }
 
-/// The uuid tail of `rollout-<ISO8601>-<uuid>.jsonl`, compressed or not.
+/// The thread id in `rollout-<ISO8601>-<thread_id>.jsonl`, compressed or not.
 ///
 /// The timestamp itself contains dashes, so this takes the tail rather than
-/// splitting: a uuid is five dash-separated groups.
+/// splitting: a uuid is five dash-separated groups. A reverted thread's name
+/// has `_<rollout_id>` after the thread id, which a resume does not take.
 fn session_id_from_path(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let name = name.strip_suffix(".zst").unwrap_or(name);
     let stem = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    let stem = stem.split_once('_').map_or(stem, |(thread, _)| thread);
     let parts: Vec<&str> = stem.split('-').collect();
     if parts.len() < 5 {
         return None;
@@ -1230,6 +1235,22 @@ mod tests {
             Some("019fd80e-eb27-70e3-ad2e-ed939930901a".to_string())
         );
         assert_eq!(session_id_from_path(Path::new("/x/notes.txt")), None);
+    }
+
+    /// Name format from `codex-rs/rollout/src/rollout_file_name.rs` at
+    /// `rust-v0.167.0`.
+    #[test]
+    fn a_reverted_thread_is_identified_by_its_thread_id() {
+        for extension in ["jsonl", "jsonl.zst"] {
+            let name = format!(
+                "/x/rollout-2026-08-06T10-11-24-aaaaaaaa-1111-2222-3333-444444444444_bbbbbbbb-5555-6666-7777-888888888888.{extension}"
+            );
+            assert_eq!(
+                session_id_from_path(Path::new(&name)).as_deref(),
+                Some("aaaaaaaa-1111-2222-3333-444444444444"),
+                "{extension}"
+            );
+        }
     }
 
     #[test]
