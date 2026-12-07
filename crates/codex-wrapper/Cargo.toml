@@ -29,7 +29,7 @@ app-server = ["json", "tokio/rt", "tokio/sync", "tokio/net", "dep:tokio-tungsten
 
 [dependencies]
 serde = { workspace = true }
-serde_json = { version = "1", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 ruzstd = { version = "0.9", optional = true, default-features = false, features = ["std"] }
 toml = { version = "1", optional = true, default-features = false, features = ["parse", "serde", "std"] }
 thiserror = { workspace = true }
