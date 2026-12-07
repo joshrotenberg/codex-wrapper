@@ -1997,7 +1997,6 @@ mod tests {
         assert_eq!(result.result.len(), prompt.len());
     }
 
-    #[cfg(unix)]
     /// A CLI that exits without reading stdin, fed more than a pipe buffer
     /// holds, so the prompt write always meets a closed pipe.
     #[cfg(unix)]
@@ -2057,6 +2056,7 @@ mod tests {
         assert!(!text.to_lowercase().contains("broken pipe"), "{text}");
     }
 
+    #[cfg(unix)]
     fn echoing_stdin_codex() -> Codex {
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
