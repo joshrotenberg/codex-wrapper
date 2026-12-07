@@ -1998,6 +1998,65 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// A CLI that exits without reading stdin, fed more than a pipe buffer
+    /// holds, so the prompt write always meets a closed pipe.
+    #[cfg(unix)]
+    fn early_exit_codex() -> Codex {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fake-codex-exits-early.sh");
+        Codex::builder()
+            .binary("/bin/bash")
+            .arg(script.to_str().unwrap())
+            .build()
+            .expect("bash must exist")
+    }
+
+    #[cfg(unix)]
+    const EARLY_EXIT_STDERR: &str = "the fake CLI refused to start";
+
+    /// The CLI's exit, not the broken pipe, is the error a caller needs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_early_exit_reports_stderr_not_a_broken_pipe() {
+        let codex = early_exit_codex();
+        let prompt = "x".repeat(1024 * 1024);
+
+        let err = ExecCommand::from_stdin(prompt)
+            .execute(&codex)
+            .await
+            .unwrap_err();
+
+        let text = err.to_string();
+        assert!(
+            matches!(err, crate::Error::CommandFailed { exit_code: 1, .. }),
+            "{err:?}"
+        );
+        assert!(text.contains(EARLY_EXIT_STDERR), "{text}");
+        assert!(!text.to_lowercase().contains("broken pipe"), "{text}");
+    }
+
+    /// The same on the streaming path, which writes stdin separately.
+    #[cfg(all(unix, feature = "json"))]
+    #[tokio::test]
+    async fn an_early_exit_reports_stderr_not_a_broken_pipe_when_streaming() {
+        let codex = early_exit_codex();
+        let prompt = "x".repeat(1024 * 1024);
+
+        let err = ExecCommand::from_stdin(prompt)
+            .stream(&codex, |_| {})
+            .await
+            .unwrap_err();
+
+        let text = err.to_string();
+        assert!(
+            matches!(err, crate::Error::CommandFailed { exit_code: 1, .. }),
+            "{err:?}"
+        );
+        assert!(text.contains(EARLY_EXIT_STDERR), "{text}");
+        assert!(!text.to_lowercase().contains("broken pipe"), "{text}");
+    }
+
     fn echoing_stdin_codex() -> Codex {
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
