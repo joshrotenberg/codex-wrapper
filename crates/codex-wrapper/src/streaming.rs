@@ -184,23 +184,10 @@ where
     // more. This runs as part of the streamed future rather than before it,
     // so a prompt larger than the pipe buffer cannot block the readers.
     let stdin_task = async {
-        let (Some(prompt), Some(mut stdin)) = (stdin_prompt, child_stdin) else {
+        let (Some(prompt), Some(stdin)) = (stdin_prompt, child_stdin) else {
             return Ok(());
         };
-        use tokio::io::AsyncWriteExt;
-        stdin
-            .write_all(prompt.as_bytes())
-            .await
-            .map_err(|e| Error::Io {
-                message: format!("failed to write the prompt to codex stdin: {e}"),
-                source: e,
-                working_dir: codex.working_dir.clone(),
-            })?;
-        stdin.shutdown().await.map_err(|e| Error::Io {
-            message: format!("failed to close codex stdin: {e}"),
-            source: e,
-            working_dir: codex.working_dir.clone(),
-        })
+        crate::exec::write_stdin_prompt(stdin, prompt, codex.working_dir.as_deref()).await
     };
 
     let stdout_task = async {

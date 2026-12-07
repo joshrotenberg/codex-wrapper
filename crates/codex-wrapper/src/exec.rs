@@ -1018,6 +1018,40 @@ where
 /// small enough that the overshoot before noticing stays trivial.
 const CAPTURE_CHUNK: usize = 8 * 1024;
 
+/// Write a stdin prompt to the child and close the handle.
+///
+/// Closing the write half is what tells the CLI the prompt is complete.
+/// Without it the child waits for more input.
+///
+/// A `BrokenPipe` is not reported. It means the child closed its stdin
+/// without reading the whole prompt, usually because it exited at once on an
+/// unknown option or a sign-in failure. Returning the pipe error would hide
+/// the reason: the caller goes on to drain stdout and stderr and wait for the
+/// process, and its exit status and stderr then produce the error. Any other
+/// write error still fails the run.
+pub(crate) async fn write_stdin_prompt(
+    mut stdin: tokio::process::ChildStdin,
+    prompt: &str,
+    working_dir: Option<&Path>,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let io_error = |what: &str, e: std::io::Error| Error::Io {
+        message: format!("{what}: {e}"),
+        source: e,
+        working_dir: working_dir.map(|p| p.to_path_buf()),
+    };
+    match stdin.write_all(prompt.as_bytes()).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+        Err(e) => return Err(io_error("failed to write the prompt to codex stdin", e)),
+    }
+    match stdin.shutdown().await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(io_error("failed to close codex stdin", e)),
+    }
+}
+
 async fn run_internal_inner(
     spec: SpawnSpec<'_>,
     stop: Option<StopFuture<'_>>,
@@ -1075,25 +1109,10 @@ async fn run_internal_inner(
     let mut child_stderr = child.stderr.take().expect("stderr was configured as piped");
 
     let write = async move {
-        let (Some(prompt), Some(mut stdin)) = (stdin_prompt, child_stdin) else {
+        let (Some(prompt), Some(stdin)) = (stdin_prompt, child_stdin) else {
             return Ok(());
         };
-        use tokio::io::AsyncWriteExt;
-        stdin
-            .write_all(prompt.as_bytes())
-            .await
-            .map_err(|e| Error::Io {
-                message: format!("failed to write the prompt to codex stdin: {e}"),
-                source: e,
-                working_dir: working_dir.map(|p| p.to_path_buf()),
-            })?;
-        // Closing the write half is what tells the CLI the prompt is
-        // complete. Without it the child waits for more input.
-        stdin.shutdown().await.map_err(|e| Error::Io {
-            message: format!("failed to close codex stdin: {e}"),
-            source: e,
-            working_dir: working_dir.map(|p| p.to_path_buf()),
-        })
+        write_stdin_prompt(stdin, prompt, working_dir).await
     };
 
     // Concurrently, not sequentially: a prompt larger than the pipe buffer
@@ -2533,12 +2552,13 @@ mod tests {
         );
     }
 
-    /// A broken stdin pipe is terminal only after the owned process group has been
-    /// stopped. Returning the write error first would release the caller while
-    /// the provider could still mutate the workspace.
+    /// A child that closes stdin but keeps running is not a failed run: the
+    /// prompt write's `BrokenPipe` is ignored and the run waits for the child,
+    /// whose exit decides the result. A timeout still bounds that wait, and
+    /// the owned process group is stopped and reaped before it returns.
     #[cfg(unix)]
     #[tokio::test]
-    async fn stdin_write_failure_stops_and_reaps_before_returning() {
+    async fn stdin_closed_child_is_settled_by_the_timeout() {
         use crate::test_support::is_running_for_test;
 
         let pid_file = crate::test_support::PidFile::new("stdin-write-failure");
@@ -2553,6 +2573,7 @@ mod tests {
                 pid_file.path().to_str().unwrap(),
             )
             .termination_grace(Duration::from_millis(10))
+            .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
 
@@ -2564,15 +2585,15 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(result, Err(Error::Io { ref message, .. }) if message.contains("stdin")),
-            "expected a stdin error, got: {result:?}"
+            matches!(result, Err(Error::Timeout { .. })),
+            "expected a timeout, got: {result:?}"
         );
 
         let (parent, child) = read_pids(&pid_file).await;
         assert!(!is_running_for_test(parent), "codex ({parent}) survived");
         assert!(
             !is_running_for_test(child),
-            "the subprocess ({child}) survived the stdin failure"
+            "the subprocess ({child}) survived the timeout"
         );
     }
 
