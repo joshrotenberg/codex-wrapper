@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.5] - 2026-12-07
+
+### Bug Fixes
+
+- *(deps)* Require serde_json 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 
+- *(exec)* Report the CLI's exit when it closes stdin early 
+
+
+
 ## [0.5.4] - 2026-12-04
 
 ### Features
